@@ -5,8 +5,5 @@
 !README.md
 !LICENSE
 !src/
-!tests/
 **/__pycache__
 **/*.egg-info
-**/.pytest_cache
-**/.ruff_cache

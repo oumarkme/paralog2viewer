@@ -61,12 +61,3 @@ RUN pip install --no-cache-dir --no-deps /src \
 
 ENTRYPOINT []
 CMD ["paralog2viewer", "--help"]
-
-# Test stage: dev tools and the tests, run inside the image by CI.
-FROM runtime AS test
-WORKDIR /repo
-RUN pip install --no-cache-dir pytest==9.2.0 ruff==0.17.5
-COPY pyproject.toml VERSION README.md LICENSE ./
-COPY src/ src/
-COPY tests/ tests/
-RUN pip install --no-cache-dir --no-deps -e .

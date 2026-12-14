@@ -1,6 +1,6 @@
 # paralog2viewer usage
 
-Reference for paralog2viewer v1.3.2. Install and the minimum run are in the [README](../README.md).
+Reference for paralog2viewer v1.3.3. Install and the minimum run are in the [README](../README.md).
 
 ## Input files and where to get them
 
@@ -195,7 +195,7 @@ pytest -q tests
 ruff check && ruff format --check
 ```
 
-The version lives in `VERSION` only. GitHub Actions (`.github/workflows/ci.yml`) builds the test image from `docker/Dockerfile` and runs ruff and pytest inside it. On a push to `main` or a `v*` tag it pushes the runtime image to `ghcr.io/oumarkme/paralog2viewer`. A tag must equal `v` plus the content of `VERSION`.
+The version lives in `VERSION` only. Run the tests above before a push; CI does not run them. On a push to `main` or a `v*` tag, GitHub Actions (`.github/workflows/ci.yml`) builds the image from `docker/Dockerfile` and pushes it to `ghcr.io/oumarkme/paralog2viewer`. A tag must equal `v` plus the content of `VERSION`.
 
 ## Third-party licenses
 
