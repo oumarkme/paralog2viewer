@@ -271,6 +271,8 @@ def check_inputs(settings: config.RunSettings) -> Inputs:
         if isinstance(v, dict)
         and v.get("final_haplotypes")
         and not v.get("phase_region")
+        # A record without details is incomplete, not stale (split skips it).
+        and isinstance(v.get("haplotype_details"), dict)
     )
     if stale:
         raise PipelineError(

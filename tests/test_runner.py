@@ -661,6 +661,21 @@ def test_calling_region_is_cut_to_the_data_padding():
 def test_json_without_phase_region_is_rejected_up_front(env):
     data = json.loads(env.json.read_text())
     data["geneA"]["final_haplotypes"] = {"a": "geneA_hap1"}
+    data["geneA"]["haplotype_details"] = {"geneA_hap1": {}}
     env.json.write_text(json.dumps(data))
     with pytest.raises(runner.PipelineError, match="phase_region"):
+        runner.check_inputs(env.settings())
+
+
+def test_record_without_details_or_region_is_not_stale(env):
+    # Paraphase on WGS data: CFHclust names haplotypes, all else null.
+    data = json.loads(env.json.read_text())
+    data["CFHclust"] = {
+        "final_haplotypes": {"a": "CFHclust_hap1"},
+        "phase_region": None,
+        "haplotype_details": None,
+    }
+    env.json.write_text(json.dumps(data))
+    # The fixture has no data manifest; the JSON check must pass first.
+    with pytest.raises(runner.PipelineError, match="data directory"):
         runner.check_inputs(env.settings())

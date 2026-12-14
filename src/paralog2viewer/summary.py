@@ -311,6 +311,9 @@ def build_model(
     no_haps: list[str] = []
     for rec in audit.get("genes", []):
         name = rec.get("gene", "")
+        if rec.get("status") == "incomplete_paraphase_record":
+            no_haps.append(f"{name} (Paraphase record incomplete, skipped)")
+            continue
         if rec.get("status") != "resolved":
             no_haps.append(name)
             continue

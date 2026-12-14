@@ -275,7 +275,9 @@ def regions_from_paraphase_json(path: Path) -> list[Region]:
     for gene, result in data.items():
         text = result.get("phase_region")
         if not text:
-            if result.get("final_haplotypes"):
+            if result.get("final_haplotypes") and isinstance(
+                result.get("haplotype_details"), dict
+            ):
                 raise ValueError(f"{path}: {gene} has haplotypes but no region")
             continue
         try:

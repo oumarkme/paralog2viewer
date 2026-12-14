@@ -58,6 +58,12 @@ def test_regions_from_json_pad_clip_merge(tmp_path: Path) -> None:
         "GBA": {"phase_region": "38:chr1:1001-1100", "final_haplotypes": {}},
         "CFHclust": {"phase_region": "38:chr1:1500-1600,38:chr2:100-200"},
         "none": {"phase_region": None, "final_haplotypes": None},
+        # Incomplete record (WGS CFHclust): haplotypes named, rest null.
+        "partial": {
+            "phase_region": None,
+            "final_haplotypes": {"a": "partial_hap1"},
+            "haplotype_details": None,
+        },
     }
     js = tmp_path / "a.json"
     js.write_text(json.dumps(data))

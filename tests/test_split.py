@@ -115,6 +115,30 @@ def test_selects_confident_primary_reads_by_hap(tmp_path, ref):
     ]
 
 
+def test_region_with_null_details_is_skipped(tmp_path, ref):
+    # Paraphase on WGS data: CFHclust names haplotypes, all details null.
+    records = [
+        {"name": "r1", "rn": "g", "hp": "g_hap1"},
+        {"name": "r2", "rn": "c", "hp": "c_hap1"},
+    ]
+    bam = make_bam(tmp_path / "p.bam", records)
+    broken = {
+        "final_haplotypes": {"x1": "c_hap1", "x2": "c_hap2"},
+        "phase_region": "38:chrT:101-1500",
+        "haplotype_details": None,
+        "total_cn": None,
+    }
+    js = make_json(tmp_path / "p.json", {"g": gene(["g_hap1"]), "c": broken})
+    work = tmp_path / "W"
+    jobs = split_haplotypes(bam, js, ref, work, 1)
+    assert [j.hp for j in jobs] == ["g_hap1"]
+    audit = json.loads((work / "split_audit.json").read_text())
+    assert {g["gene"]: g["status"] for g in audit["genes"]} == {
+        "c": "incomplete_paraphase_record",
+        "g": "resolved",
+    }
+
+
 def test_chimeric_duplicate_primary_kept_once(tmp_path, ref):
     records = [
         {"name": "r1", "rn": "g", "hp": "g_hap1", "pos": 100},

@@ -16,6 +16,7 @@ from __future__ import annotations
 import collections
 import csv
 import json
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 import pysam
+
+LOGGER = logging.getLogger(__name__)
 
 # Paraphase YC colors that mark a confident haplotype assignment.
 CONFIDENT_COLORS = frozenset({"166,206,227", "178,223,138", "177,156,217"})
@@ -213,14 +216,34 @@ def _plan_jobs(
     with pysam.AlignmentFile(str(bam_path), "rb") as bam:
         for region, result in sorted(data.items()):
             final = result.get("final_haplotypes") or {}
+            all_details = result.get("haplotype_details")
+            # Some Paraphase records name haplotypes but leave every
+            # detail null (seen for CFHclust in WGS data); skip the region.
+            incomplete = bool(final) and not (
+                isinstance(all_details, dict)
+                and all(
+                    isinstance(all_details.get(h), dict) for h in final.values()
+                )
+            )
+            if incomplete:
+                status = "incomplete_paraphase_record"
+                LOGGER.warning(
+                    "%s: Paraphase lists haplotypes without details; "
+                    "region skipped",
+                    region,
+                )
+            elif final:
+                status = "resolved"
+            else:
+                status = "no_resolved_haplotypes"
             audit["genes"].append(
                 {
                     "gene": region,
                     "resolved_haplotypes": len(set(final.values())),
-                    "status": "resolved" if final else "no_resolved_haplotypes",
+                    "status": status,
                 }
             )
-            if not final:
+            if status != "resolved":
                 continue
             try:
                 loci = parse_phase_region(result["phase_region"])
@@ -251,7 +274,7 @@ def _plan_jobs(
                         f"Unsafe region or haplotype label: {region}:{hap}"
                     )
                 selected, fetch_lo, fetch_hi = chrom, lo - 1, hi
-                details = result["haplotype_details"][hap]
+                details = all_details[hap]
                 bounds = details.get("boundary")
                 status = "not_applicable"
                 if _is_gene2(region, hap, smn2, native):

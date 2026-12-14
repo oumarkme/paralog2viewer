@@ -181,6 +181,23 @@ def test_model_status_order_and_cn(tmp_path: Path) -> None:
     assert [p.name for p in by_name["D_x"]["figures"]] == ["D_x_SYM.jpeg"]
 
 
+def test_incomplete_paraphase_region_is_named(tmp_path: Path) -> None:
+    files = _run_files(tmp_path)
+    audit_path = files["work_dir"] / "split_audit.json"
+    audit = json.loads(audit_path.read_text())
+    audit["genes"].append(
+        {
+            "gene": "CFHclust",
+            "resolved_haplotypes": 7,
+            "status": "incomplete_paraphase_record",
+        }
+    )
+    audit_path.write_text(json.dumps(audit))
+    model = summary.build_model(**files)
+    assert "CFHclust (Paraphase record incomplete, skipped)" in model["no_haps"]
+    assert "CFHclust" not in {g["name"] for g in model["genes"]}
+
+
 def test_every_flagged_row_has_a_reason_and_known_hit_matches(
     tmp_path: Path,
 ) -> None:
