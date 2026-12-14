@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-import json
+import dataclasses
+import os
 import threading
 from pathlib import Path
 
@@ -11,8 +12,8 @@ import pysam
 import pytest
 
 from paralog2viewer import annotate, proc
-from paralog2viewer.datalayout import DataLayout
-from test_lookups import make_profile
+from paralog2viewer.sources import Sources
+from test_lookups import make_sources
 
 MERGED = """\
 ##fileformat=VCFv4.2
@@ -34,11 +35,18 @@ KEY_DEL = "chr6:200:CT:C"
 KEY_SYM = "chr6:500:A:<DEL>"
 KEY_BND = "chr6:700:C:C[chr6:900["
 ALL_KEYS = [KEY_SNV, KEY_SNV2, KEY_DEL, KEY_SYM, KEY_BND]
+# VEP --tab writes one column per field (no Extra column).
+VEP_FIELDS = ("IMPACT", "VARIANT_CLASS", "SYMBOL", "CANONICAL", "MANE_SELECT",
+              "EXON", "HGVSc", "HGVSp", "gnomADe_AF", "MAX_AF")  # fmt: skip
 VEP_HEADER = (
     "#Uploaded_variation\tLocation\tAllele\tGene\tFeature\tFeature_type\t"
     "Consequence\tcDNA_position\tCDS_position\tProtein_position\t"
-    "Amino_acids\tCodons\tExisting_variation\tExtra"
+    "Amino_acids\tCodons\tExisting_variation\t" + "\t".join(VEP_FIELDS)
 )
+
+
+def _fields(**values: str) -> str:
+    return "\t".join(values.get(name, "-") for name in VEP_FIELDS)
 
 
 def write_merged(path: Path, text: str = MERGED) -> Path:
@@ -65,7 +73,12 @@ class FakeAnnotators:
         self.fail = fail
         self.calls: list[list[str]] = []
         self.order: list[str] = []
-        self.barrier = threading.Barrier(2, timeout=20)
+        # Set to a Barrier(2) to check VEP and ANNOVAR run concurrently.
+        self.barrier: threading.Barrier | None = None
+
+    def _wait(self) -> None:
+        if self.barrier is not None:
+            self.barrier.wait()
 
     def __call__(self, cmd, *, cwd=None, env=None, stdout=None, stderr=None):
         argv = [str(c) for c in cmd]
@@ -93,7 +106,7 @@ class FakeAnnotators:
         small = Path(src).name == "small.vcf"
         if small:
             self.order.append("vep_small")
-            self.barrier.wait()
+            self._wait()
         lines = ["## fake VEP", VEP_HEADER]
         for _chrom, pos, ident, ref, alt, *_ in self._sites(src):
             shown = ident if self.echo_id else "."
@@ -112,33 +125,42 @@ class FakeAnnotators:
             if not small:
                 lines.append(
                     f"{shown}\t{loc}\t{alt}\t-\t-\t-\tintergenic_variant"
-                    "\t-\t-\t-\t-\t-\t-\tIMPACT=MODIFIER"
+                    "\t-\t-\t-\t-\t-\t-\t" + _fields(IMPACT="MODIFIER")
                 )
                 continue
-            common = "SYMBOL=CYP21A2;IMPACT=MODERATE;EXON=2/10"
+            common = {"SYMBOL": "CYP21A2", "IMPACT": "MODERATE",
+                      "EXON": "2/10", "MANE_SELECT": "NM_000500.9",
+                      "VARIANT_CLASS": "SNV", "gnomADe_AF": "0.01",
+                      "MAX_AF": "0.02"}  # fmt: skip
             lines.append(
                 f"{shown}\t{loc}\t{vep_alt}\tENSG1\tENST00000000001\tTranscript"
-                f"\tmissense_variant\t1\t1\t1\tA/V\tGcc/Gtc\trs1\t{common};"
-                "CANONICAL=YES;MANE_SELECT=NM_000500.9;"
-                "HGVSc=ENST00000000001.1:c.1A>G;am_class=likely_pathogenic"
+                f"\tmissense_variant\t1\t1\t1\tA/V\tGcc/Gtc\trs1\t"
+                + _fields(
+                    **common,
+                    CANONICAL="YES",
+                    HGVSc="ENST00000000001.1:c.1A>G",
+                )  # fmt: skip
             )
             lines.append(
                 f"{shown}\t{loc}\t{vep_alt}\tENSG1\tNM_000500.9\tTranscript"
-                f"\tmissense_variant\t1\t1\t1\tA/V\tGcc/Gtc\trs1\t{common};"
-                "MANE_SELECT=NM_000500.9;HGVSc=NM_000500.9:c.1A>G;"
-                "HGVSp=NP_1.1:p.Ala1Val;am_pathogenicity=0.9;"
-                "MaxEntScan_diff=0.1;VARIANT_CLASS=SNV;gnomADg_AF=0.01"
+                f"\tmissense_variant\t1\t1\t1\tA/V\tGcc/Gtc\trs1\t"
+                + _fields(
+                    **common,
+                    HGVSc="NM_000500.9:c.1A>G",
+                    HGVSp="NP_1.1:p.Ala1Val",
+                )  # fmt: skip
             )
         dst.write_text("\n".join(lines) + "\n")
 
     def _annovar(self, argv: list[str]) -> None:
         self.order.append("annovar")
-        self.barrier.wait()
+        self._wait()
         if self.fail == "annovar":
             raise proc.ToolError("annovar failed")
         prefix = argv[argv.index("-out") + 1]
         header = ["Chr", "Start", "End", "Ref", "Alt", "Func.refGene",
-                  "Gene.refGene", "ClinVar_SIG"]  # fmt: skip
+                  "Gene.refGene", "AAChange.refGene", "REVEL_score",
+                  "CADD_phred"]  # fmt: skip
         header += [f"Otherinfo{i}" for i in range(1, 12)]
         rows, avin = ["\t".join(header)], []
         for chrom, pos, ident, ref, alt, qual, flt, info in self._sites(
@@ -147,9 +169,9 @@ class FakeAnnotators:
             start, a_ref, a_alt = int(pos), ref, alt
             if ref[0] == alt[0]:
                 a_ref, a_alt, start = ref[1:] or "-", alt[1:] or "-", start + 1
-            sig = "Pathogenic" if alt == "A" else "."
             cells = ["6", str(start), str(start + len(a_ref) - 1), a_ref,
-                     a_alt, "exonic", "CYP21A2(dist=0);TNXB", sig,
+                     a_alt, "exonic", "CYP21A2(dist=0);TNXB",
+                     "CYP21A2:NM_000500:exon2:c.A1G:p.A1V", "0.7", "25.1",
                      "het", "30", "10", chrom, pos, ident, ref, alt, qual,
                      flt, info]  # fmt: skip
             rows.append("\t".join(cells))
@@ -177,13 +199,24 @@ class FakeAnnotators:
 
 
 @pytest.fixture
-def layout(tmp_path: Path) -> DataLayout:
-    """A data directory with a manifest and the synthetic profile."""
-    root = tmp_path / "data"
-    root.mkdir()
-    (root / "manifest.json").write_text(json.dumps({"build": "GRCh38"}))
-    make_profile(root / "profile")
-    return DataLayout(root)
+def sources(tmp_path: Path) -> Sources:
+    """Every source: VEP, the lookup tables, ANNOVAR and InterVar."""
+    tables = make_sources(tmp_path / "src")
+    tools = {}
+    for name, script in (("annovar", "table_annovar.pl"),
+                         ("intervar", "Intervar.py")):  # fmt: skip
+        tools[name] = tmp_path / name
+        tools[name].mkdir()
+        (tools[name] / script).write_text("")
+    (tmp_path / "annovar" / "humandb").mkdir()
+    (tmp_path / "intervar" / "intervardb").mkdir()
+    (tmp_path / "vep" / "homo_sapiens_merged").mkdir(parents=True)
+    return dataclasses.replace(
+        tables,
+        vep_cache=tmp_path / "vep",
+        annovar=tools["annovar"],
+        intervar=tools["intervar"],
+    )
 
 
 @pytest.fixture
@@ -196,7 +229,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeAnnotators:
 
 def run_all(
     tmp_path: Path,
-    layout: DataLayout,
+    sources: Sources,
     name: str = "w",
     merged: Path | None = None,
 ) -> tuple[Path, Path]:
@@ -205,12 +238,16 @@ def run_all(
     out = annotate.annotate_alleles(
         merged,
         tmp_path / "ref.fa",
-        layout,
+        sources,
         tmp_path / name,
         tmp_path / "cache" / "annot.sqlite",
         threads=2,
     )
     return out, merged
+
+
+def records_of(path: Path) -> dict[str, dict]:
+    return {r["allele_key"]: r for r in annotate.read_records(path)}
 
 
 def test_sites_only_vcf_splits_small_and_symbolic(tmp_path: Path) -> None:
@@ -226,15 +263,14 @@ def test_sites_only_vcf_splits_small_and_symbolic(tmp_path: Path) -> None:
 
 
 def test_annotate_alleles_end_to_end(
-    tmp_path: Path, layout: DataLayout, fake: FakeAnnotators
+    tmp_path: Path, sources: Sources, fake: FakeAnnotators
 ) -> None:
-    out, _ = run_all(tmp_path, layout)
-    records = {r["allele_key"]: r for r in annotate.read_records(out)}
+    out, _ = run_all(tmp_path, sources)
+    records = records_of(out)
     assert list(records) == ALL_KEYS
     assert all(tuple(r) == annotate.RECORD_FIELDS for r in records.values())
 
     snv = records[KEY_SNV]
-    assert snv["annovar"]["Chr"] == "6" and "Otherinfo1" not in snv["annovar"]
     assert snv["intervar_class"] == "Likely pathogenic"
     assert snv["intervar"].startswith(" InterVar: Likely pathogenic PVS1=0")
     assert (snv["clinvar"], snv["clinvar_vid"]) == ("Pathogenic", "111")
@@ -243,75 +279,108 @@ def test_annotate_alleles_end_to_end(
     # the canonical Ensembl row.
     assert snv["transcript_source"] == "default_transcript"
     assert snv["transcript"] == "NM_000500.9"
-    assert snv["hgvsc"] == "NM_000500.9:c.1A>G" and snv["exon"] == "2/10"
+    assert snv["hgvsc"] == "NM_000500.9:c.1A>G"
+    assert snv["hgvsp"] == "NP_1.1:p.Ala1Val"
     assert snv["gene"] == "CYP21A2" and snv["consequence"] == "missense_variant"
-    assert snv["am_pathogenicity"] == "0.9" and snv["am_class"] == ""
-    assert snv["maxentscan"] == {"MaxEntScan_diff": "0.1"}
-    assert snv["vep_variant"]["VARIANT_CLASS"] == "SNV"
-    assert snv["vep_variant"]["gnomADg_AF"] == "0.01"
-    assert len(snv["vep_transcripts"]) == 2
-    # The fake ANNOVAR names CYP21A2 and TNXB, so both genes are looked up.
-    assert snv["genes"] == ["CYP21A2", "TNXB"]
-    assert snv["panel"] == "Panel A,Panel B,Panel A"
-    assert snv["inheritance"] == "AD, AR"
+    assert snv["max_af"] == 0.02 and snv["vep_symbols"] == ["CYP21A2"]
+    assert (snv["revel"], snv["cadd_phred"]) == ("0.7", "25.1")
+    assert snv["aachange_refgene"] == "CYP21A2:NM_000500:exon2:c.A1G:p.A1V"
+    assert snv["annovar_genes"] == ["CYP21A2", "TNXB"]
 
     # Indel: joined through the original VCF columns despite ANNOVAR's
     # rewritten coordinates, and through the VEP trimming of the allele.
-    assert records[KEY_DEL]["annovar"]["Start"] == "201"
+    assert records[KEY_DEL]["revel"] == "0.7"
     assert records[KEY_DEL]["clinvar"] == "Likely pathogenic"
     assert records[KEY_DEL]["transcript"] == "NM_000500.9"
 
     sym = records[KEY_SYM]
-    assert sym["annovar"] == {} and sym["intervar"] == ""
-    assert (
-        sym["symbolic"] is True and sym["consequence"] == "intergenic_variant"
-    )
+    assert sym["intervar"] == "" and sym["annovar_genes"] == []
+    assert sym["symbolic"] is True
+    assert sym["consequence"] == "intergenic_variant"
     assert sym["transcript_source"] == "first_row" and sym["gene"] == ""
 
     assert annotate.pathogenic_allele_keys(out) == {KEY_SNV, KEY_DEL}
 
 
-def test_commands_use_layout_paths_and_run_concurrently(
-    tmp_path: Path, layout: DataLayout, fake: FakeAnnotators
+def test_without_sources_records_are_empty_and_no_tool_runs(
+    tmp_path: Path, fake: FakeAnnotators
 ) -> None:
-    run_all(tmp_path, layout)  # the barrier fails if VEP/ANNOVAR are serial
+    out, _ = run_all(tmp_path, Sources())
+    assert not fake.calls
+    snv = records_of(out)[KEY_SNV]
+    assert snv["consequence"] == snv["clinvar"] == snv["intervar"] == ""
+    assert snv["max_af"] is None and snv["transcript_source"] == "none"
+    assert annotate.pathogenic_allele_keys(out) == set()
+
+
+def test_vep_only_runs_no_annovar(
+    tmp_path: Path, sources: Sources, fake: FakeAnnotators
+) -> None:
+    vep_only = Sources(vep_cache=sources.vep_cache)
+    out, _ = run_all(tmp_path, vep_only)
+    assert {c[0] for c in fake.calls} == {"vep"}
+    snv = records_of(out)[KEY_SNV]
+    assert snv["gene"] == "CYP21A2" and snv["intervar_class"] == ""
+    # Without the default-transcript table, MANE Select picks the row.
+    assert snv["transcript_source"] == "mane_select"
+
+
+def test_commands_use_source_paths_and_run_concurrently(
+    tmp_path: Path, sources: Sources, fake: FakeAnnotators
+) -> None:
+    fake.barrier = threading.Barrier(2, timeout=20)
+    run_all(tmp_path, sources)  # the barrier fails if VEP/ANNOVAR are serial
     vep = next(c for c in fake.calls if c[0] == "vep" and "--hgvs" in c)
     joined = " ".join(vep)
     for option in ("--merged", "--use_given_ref", "--offline", "--tab",
-                   "--cache_version 116", "--fork 2",
-                   f"--dir {layout.vep_cache}",
-                   f"--dir_plugins {layout.vep_plugins}",
-                   f"MaxEntScan,{layout.maxentscan}",
-                   f"AlphaMissense,file={layout.alphamissense}"):  # fmt: skip
+                   "--cache_version 116", "--fork 2", "--max_af",
+                   f"--dir {sources.vep_cache}"):  # fmt: skip
         assert option in joined
+    assert "--plugin" not in joined
     annovar = next(c for c in fake.calls if c[0] == "perl")
-    assert str(layout.annovar_humandb) in annovar and "-vcfinput" in annovar
+    assert annovar[1] == f"{sources.annovar}/table_annovar.pl"
+    assert str(sources.humandb) in annovar and "-vcfinput" in annovar
     intervar = next(c for c in fake.calls if c[0] == "python3")
-    assert f"--database_intervar={layout.intervardb}" in intervar
+    assert f"--database_intervar={sources.intervar_db}" in intervar
     assert "--skip_annovar" in intervar
     symbolic = [c for c in fake.calls if c[0] == "vep" and "--hgvs" not in c]
     assert len(symbolic) == 1 and "--symbol" in symbolic[0]
     assert fake.order.index("annovar") < fake.order.index("intervar")
 
 
+def test_annovar_protocol_takes_newest_version_and_skips_missing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    for name in ("refGene", "dbnsfp42a", "dbnsfp47a", "dbnsfp47aMrna",
+                 "avsnp150", "ALL.sites.2015_08", "rmsk"):  # fmt: skip
+        (tmp_path / f"hg38_{name}.txt").write_text("")
+    (tmp_path / "hg38_clinvar_20210501.txt.gz").write_text("")
+    with caplog.at_level("WARNING", logger="paralog2viewer"):
+        protocol, operation = annotate.annovar_protocol(tmp_path)
+    assert protocol == "refGene,1000g2015aug_all,dbnsfp47a,rmsk"
+    assert operation == "g,f,f,r"
+    # InterVar reads the avsnp147 column by name; avsnp150 is not used.
+    assert "avsnp147 not in" in caplog.text
+
+
 def test_join_falls_back_to_location_and_allele(
-    tmp_path: Path, layout: DataLayout, fake: FakeAnnotators
+    tmp_path: Path, sources: Sources, fake: FakeAnnotators
 ) -> None:
     fake.echo_id = False
-    out, _ = run_all(tmp_path, layout)
-    records = {r["allele_key"]: r for r in annotate.read_records(out)}
+    out, _ = run_all(tmp_path, sources)
+    records = records_of(out)
     assert records[KEY_SNV]["transcript"] == "NM_000500.9"
     assert records[KEY_DEL]["transcript"] == "NM_000500.9"
     assert records[KEY_SYM]["consequence"] == "intergenic_variant"
 
 
-def test_cache_hits_skip_annotators_and_manifest_change_invalidates(
-    tmp_path: Path, layout: DataLayout, fake: FakeAnnotators
+def test_cache_hits_skip_annotators_and_source_change_invalidates(
+    tmp_path: Path, sources: Sources, fake: FakeAnnotators
 ) -> None:
-    first, merged = run_all(tmp_path, layout, "w1")
+    first, merged = run_all(tmp_path, sources, "w1")
     assert fake.calls
     fake.calls.clear()
-    second, _ = run_all(tmp_path, layout, "w2")
+    second, _ = run_all(tmp_path, sources, "w2")
     assert not fake.calls
     assert list(annotate.read_records(first)) == list(
         annotate.read_records(second)
@@ -321,28 +390,30 @@ def test_cache_hits_skip_annotators_and_manifest_change_invalidates(
     new = "chr6\t300\t.\tA\tG\t.\tPASS\t.\tGT\t1\t1\n"
     extra = MERGED.replace("chr6\t500", new + "chr6\t500")
     grown = write_merged(tmp_path / "grown.vcf", extra)
-    fake.barrier = threading.Barrier(2, timeout=20)
-    run_all(tmp_path, layout, "w3", merged=grown)
+    run_all(tmp_path, sources, "w3", merged=grown)
     assert vcf_ids(tmp_path / "w3" / "annotation" / "small.vcf") == [
         "chr6:300:A:G"
     ]
 
+    # Dropping a source, or a changed source file, gives new records.
     fake.calls.clear()
-    fake.barrier = threading.Barrier(2, timeout=20)
-    (layout.root / "manifest.json").write_text(json.dumps({"build": "new"}))
-    run_all(tmp_path, layout, "w4")
+    out, _ = run_all(tmp_path, dataclasses.replace(sources, hgmd=None), "w4")
+    assert fake.calls and records_of(out)[KEY_SNV]["hgmd_class"] == ""
+    fake.calls.clear()
+    sources.clinvar.write_bytes(sources.clinvar.read_bytes() + b"")
+    os.utime(sources.clinvar, (1, 1))
+    run_all(tmp_path, sources, "w5")
     assert fake.calls
 
 
 def test_tool_failure_raises_and_nothing_is_cached(
-    tmp_path: Path, layout: DataLayout, fake: FakeAnnotators
+    tmp_path: Path, sources: Sources, fake: FakeAnnotators
 ) -> None:
     fake.fail = "annovar"
     with pytest.raises(proc.ToolError):
-        run_all(tmp_path, layout)
+        run_all(tmp_path, sources)
     cache = annotate.RecordCache(
-        tmp_path / "cache" / "annot.sqlite",
-        annotate.manifest_checksum(layout),
+        tmp_path / "cache" / "annot.sqlite", sources.fingerprint()
     )
     assert cache.get_many(ALL_KEYS) == {}
 
@@ -440,29 +511,25 @@ def test_read_multianno_requires_otherinfo(tmp_path: Path) -> None:
 
 
 def test_is_pathogenic_is_exact() -> None:
-    def record(sig: str = "", table: str = "", iv: str = "") -> dict:
-        return {"annovar": {"ClinVar_SIG": sig}, "clinvar": table,
-                "intervar_class": iv}  # fmt: skip
+    def record(table: str = "", iv: str = "", hgmd: str = "") -> dict:
+        return {"clinvar": table, "intervar_class": iv, "hgmd_class": hgmd}
 
-    assert annotate.is_pathogenic(record(sig="Likely_pathogenic"))
-    assert annotate.is_pathogenic(record(sig="Pathogenic/Likely_pathogenic"))
     assert annotate.is_pathogenic(record(table="Likely pathogenic"))
+    assert annotate.is_pathogenic(record(table="Pathogenic/Likely pathogenic"))
     assert annotate.is_pathogenic(record(iv="Pathogenic"))
-    assert annotate.is_pathogenic({**record(), "hgmd_class": "DM"})
-    assert annotate.is_pathogenic({**record(), "hgmd_class": "DM?"})
-    assert not annotate.is_pathogenic({**record(), "hgmd_class": "DP"})
-    assert not annotate.is_pathogenic(
-        record(sig="Conflicting_interpretations_of_pathogenicity")
-    )
+    assert annotate.is_pathogenic(record(hgmd="DM"))
+    assert annotate.is_pathogenic(record(hgmd="DM?"))
+    assert not annotate.is_pathogenic(record(hgmd="DP"))
     conflict = "Conflicting classifications of pathogenicity[P(27)|LP(2)]"
-    assert not annotate.is_pathogenic(
-        record(sig="Pathogenic/Likely_pathogenic", table=conflict)
-    )
+    assert not annotate.is_pathogenic(record(table=conflict))
     assert annotate.is_pathogenic(
         record(table=conflict, iv="Likely pathogenic")
     )
-    assert not annotate.is_pathogenic(record(sig="Benign", iv="Likely benign"))
+    assert not annotate.is_pathogenic(
+        record(table="Benign", iv="Likely benign")
+    )
     assert not annotate.is_pathogenic(record(iv="Uncertain significance"))
+    assert not annotate.is_pathogenic({})
 
 
 def test_cache_is_not_reused_across_tool_versions(
@@ -474,22 +541,3 @@ def test_cache_is_not_reused_across_tool_versions(
     monkeypatch.setattr(annotate, "CACHE_SCHEMA", "2+99.0.0")
     assert cache.get_many(["chr1:1:A:C"]) == {}
     cache.close()
-
-
-def test_read_vep_tab_takes_fields_from_their_own_columns(
-    tmp_path: Path,
-) -> None:
-    # VEP --tab writes one column per field and has no Extra column.
-    path = tmp_path / "v.txt"
-    path.write_text(
-        "## VEP\n"
-        + VEP_HEADER.removesuffix("\tExtra")
-        + "\tSYMBOL\tMANE_SELECT\tHGVSc\tMAX_AF\n"
-        "k\t6:100\tA\tENSG1\tNM_1.1\tTranscript\tmissense_variant"
-        "\t-\t-\t-\t-\t-\t-\tCYP21A2\tNM_1.1\tNM_1.1:c.1A>G\t0.02\n"
-    )
-    (row,) = annotate.read_vep_tab(path)
-    assert row["_extra"]["SYMBOL"] == "CYP21A2"
-    assert row["_extra"]["MAX_AF"] == "0.02"
-    (tx,) = annotate.vep_transcripts([row])
-    assert tx["mane_select"] == "NM_1.1" and tx["hgvsc"] == "NM_1.1:c.1A>G"

@@ -1,24 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Table lookups that replace the MViewer.CLI profile tables.
+"""Variant lookups in ClinVar, HGMD and Taiwan Biobank, each optional.
 
-Variant lookups (ClinVar, Taiwan Biobank, HGMD) use tabix on the tables in
-the data directory (see :class:`paralog2viewer.datalayout.DataLayout`) and
-match on position and alleles (Taiwan Biobank: exact position and REF).
-Gene lookups read ``PanelList.tsv``,
-``genemap2.txt`` (OMIM) and ``DefaultTranscript.tsv`` into memory once.
+Every lookup uses tabix and matches on position and alleles (Taiwan
+Biobank: exact position and REF). ClinVar is read from the NCBI VCF
+(``clinvar.vcf.gz``) or from the legacy table of a data directory. A source
+that is not given returns empty values.
 
 Coordinates: all inputs are 1-based VCF-style (POS, REF, ALT). Table rows
 written in ANNOVAR style (``-`` for an empty allele, start of the base before
 an insertion) are converted to the same minimal form before comparison, so
 VCF-style and ANNOVAR-style rows both match (:func:`minimal_allele`).
 
-Validated against the baseline MViewer tables (two samples, 9,901 rows); the
-rules are in :meth:`AlleleFreqTable.query` and :meth:`GeneTables.gene_info`.
-Column names are found by candidate lists; a table whose header matches none
-raises ``LookupSchemaError`` rather than returning silent blanks. Callers
-can pass their own candidate lists. The baseline ``Gene`` column is a
-multi-source union of symbols; its sources are not resolved here, the caller
-supplies the symbols.
+The legacy-table rules were validated against the baseline MViewer tables
+(two samples, 9,901 rows; :meth:`AlleleFreqTable.query`). Column names are
+found by candidate lists; a table whose header matches none raises
+``LookupSchemaError`` rather than returning silent blanks.
 """
 
 from __future__ import annotations
@@ -26,13 +22,12 @@ from __future__ import annotations
 import gzip
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from functools import cached_property
 from pathlib import Path
 
 import pysam
 
-from paralog2viewer.datalayout import DataLayout, bare_chrom
+from paralog2viewer.datalayout import bare_chrom
+from paralog2viewer.sources import Sources
 
 # Candidate header names (compared case-insensitively, first hit wins).
 CLINVAR_COLUMNS: Mapping[str, Sequence[str]] = {
@@ -64,43 +59,16 @@ TAIWAN_BIOBANK_COLUMNS: Mapping[str, Sequence[str]] = {
 }
 # Values of an ``assembly`` column that denote GRCh38 (lower case).
 GRCH38_NAMES = frozenset({"grch38", "hg38"})
-PANEL_COLUMNS: Mapping[str, Sequence[str]] = {
-    "gene": ("gene", "genes", "gene symbol", "gene_symbol", "symbol"),
-    "panel": ("panel", "panels", "panel name", "panel_name", "list"),
-}
 DEFAULT_TRANSCRIPT_RE = re.compile(r"\b((?:NM|NR|XM|XR)_\d+|ENST\d+)(?:\.\d+)?")
 HGMD_CLASS_KEY = "CLASS"
-OMIM_SYMBOL_COLUMN = "Approved Gene Symbol"
-OMIM_PHENOTYPE_COLUMN = "Phenotypes"
-OMIM_ALIASES_COLUMN = "Gene Symbols"
-# OMIM inheritance term -> short code (assumed to follow MViewer's display;
-# unknown terms are kept unchanged).
-INHERITANCE_CODES: Mapping[str, str] = {
-    "autosomal dominant": "AD",
-    "autosomal recessive": "AR",
-    "x-linked": "XL",
-    "x-linked dominant": "XLD",
-    "x-linked recessive": "XLR",
-    "y-linked": "YL",
-    "mitochondrial": "Mi",
-    "multifactorial": "Multi",
-    "isolated cases": "IC",
-    "digenic dominant": "DD",
-    "digenic recessive": "DR",
-    "somatic mutation": "SMu",
-    "somatic mosaicism": "SMo",
-    "pseudoautosomal dominant": "PAD",
-    "pseudoautosomal recessive": "PAR",
+# ClinVar class -> abbreviation in a conflict's submitter counts.
+CLINVAR_SHORT: Mapping[str, str] = {
+    "Pathogenic": "P",
+    "Likely_pathogenic": "LP",
+    "Uncertain_significance": "V",
+    "Likely_benign": "LB",
+    "Benign": "B",
 }
-# Display order of inheritance codes in the baseline. Only these orders are
-# seen there (AD, AR, Multi and XLR, XLD, XL); the position of Multi relative
-# to the X-linked codes and the order of all other codes are not constrained
-# by the data, so other codes follow alphabetically.
-INHERITANCE_ORDER = ("AD", "AR", "Multi", "XLR", "XLD", "XL")
-_PHENOTYPE_RE = re.compile(
-    r"^(?P<name>.*?),?\s*(?P<mim>\d{6})?\s*\((?P<key>[1-4])\)"
-    r"(?:,\s*(?P<inh>.*))?$"
-)
 
 
 class LookupSchemaError(ValueError):
@@ -313,194 +281,6 @@ class AlleleFreqTable:
         return ""
 
 
-def _inheritance_sort_key(code: str) -> tuple[int, str]:
-    """Sort key placing the codes of INHERITANCE_ORDER first, in order."""
-    if code in INHERITANCE_ORDER:
-        return INHERITANCE_ORDER.index(code), code
-    return len(INHERITANCE_ORDER), code
-
-
-def _inheritance_codes(text: str) -> list[str]:
-    """Convert an OMIM inheritance string to short codes."""
-    codes = []
-    for part in text.split(","):
-        term = part.strip()
-        if term:
-            codes.append(INHERITANCE_CODES.get(term.lower(), term))
-    return codes
-
-
-def parse_omim_phenotypes(text: str) -> list[dict[str, str]]:
-    """Parse the ``Phenotypes`` cell of genemap2.
-
-    Args:
-        text: For example ``Name, 123456 (3), Autosomal dominant; ...``.
-
-    Returns:
-        One dict per phenotype with ``text`` (the entry as written),
-        ``name``, ``mim``, ``mapping_key`` and ``inheritance`` (short codes
-        joined by ``, ``); entries that do not parse are kept with only
-        ``text`` and ``name``.
-    """
-    out = []
-    for item in text.split(";"):
-        item = item.strip()
-        if not item:
-            continue
-        match = _PHENOTYPE_RE.match(item)
-        if match is None:
-            out.append(
-                {
-                    "text": item,
-                    "name": item,
-                    "mim": "",
-                    "mapping_key": "",
-                    "inheritance": "",
-                }
-            )
-            continue
-        out.append(
-            {
-                "text": item,
-                "name": match["name"].strip().rstrip(","),
-                "mim": match["mim"] or "",
-                "mapping_key": match["key"],
-                "inheritance": ", ".join(
-                    _inheritance_codes(match["inh"] or "")
-                ),
-            }
-        )
-    return out
-
-
-@dataclass
-class GeneTables:
-    """Gene-level tables held in memory.
-
-    Attributes:
-        panels: Gene symbol -> panel names in file order.
-        omim: Gene symbol (approved, else alias) -> phenotype dicts
-            (see parse_omim_phenotypes).
-        default_transcripts: Gene symbol -> unversioned accessions, or the
-            key ``""`` when a line has no recognisable gene column.
-    """
-
-    panels: dict[str, list[str]] = field(default_factory=dict)
-    omim: dict[str, list[dict[str, str]]] = field(default_factory=dict)
-    default_transcripts: dict[str, set[str]] = field(default_factory=dict)
-
-    @cached_property
-    def all_default_accessions(self) -> set[str]:
-        """Every default transcript accession, without version.
-
-        Built once per table object; callers must not modify the set.
-        """
-        return set().union(*self.default_transcripts.values())
-
-    def gene_info(self, symbols: Iterable[str]) -> dict[str, str]:
-        """Return Panel, Phenotypes and Inheritance strings for genes.
-
-        The rules reproduce the baseline MViewer tables: each gene
-        contributes its panels (sorted, unique within the gene; not
-        deduplicated across genes) and its OMIM phenotype entries as written
-        in genemap2 (``; `` joined); genes are joined by ``,`` (panels) or
-        ``, `` (phenotypes), repeated texts removed; inheritance is the
-        union of codes in INHERITANCE_ORDER.
-
-        Args:
-            symbols: Gene symbols (HGNC); unknown symbols are ignored.
-
-        Returns:
-            Dict with ``panel``, ``phenotypes`` and ``inheritance``; empty
-            strings when nothing matches.
-        """
-        panels: list[str] = []
-        texts: list[str] = []
-        codes: set[str] = set()
-        for symbol in dict.fromkeys(symbols):
-            panels += sorted(set(self.panels.get(symbol, [])))
-            entries = self.omim.get(symbol, [])
-            texts.append("; ".join(dict.fromkeys(e["text"] for e in entries)))
-            for entry in entries:
-                codes.update(c for c in entry["inheritance"].split(", ") if c)
-        if codes & {"XLR", "XLD"}:
-            # Baseline: MViewer matches the generic term "X-linked" inside
-            # "X-linked recessive/dominant" too, so XL always accompanies.
-            codes.add("XL")
-        return {
-            "panel": ",".join(panels),
-            "phenotypes": ", ".join(dict.fromkeys(t for t in texts if t)),
-            "inheritance": ", ".join(sorted(codes, key=_inheritance_sort_key)),
-        }
-
-
-def load_panel_list(
-    path: Path, columns: Mapping[str, Sequence[str]] = PANEL_COLUMNS
-) -> dict[str, list[str]]:
-    """Read PanelList.tsv into gene -> panel names.
-
-    Args:
-        path: Tab-separated file with a header line.
-        columns: Candidate header names for ``gene`` and ``panel``. A gene
-            cell may hold several symbols separated by comma, semicolon or
-            space.
-
-    Raises:
-        LookupSchemaError: If the header lacks a gene or panel column.
-    """
-    panels: dict[str, list[str]] = {}
-    with open(path, encoding="utf-8") as handle:
-        header = handle.readline().rstrip("\n").lstrip("#").split("\t")
-        index = _find_columns(header, columns, path)
-        for line in handle:
-            cells = line.rstrip("\n").split("\t")
-            if len(cells) <= max(index.values()):
-                continue
-            panel = cells[index["panel"]].strip()
-            for symbol in re.split(r"[,;\s]+", cells[index["gene"]]):
-                if symbol and panel:
-                    panels.setdefault(symbol, []).append(panel)
-    return panels
-
-
-def load_genemap2(path: Path) -> dict[str, list[dict[str, str]]]:
-    """Read OMIM genemap2.txt into gene -> phenotype dicts.
-
-    Args:
-        path: genemap2.txt; the column header is the last ``#`` line that
-            contains ``Approved Gene Symbol``.
-
-    Raises:
-        LookupSchemaError: If that header line is missing.
-    """
-    header: list[str] | None = None
-    omim: dict[str, list[dict[str, str]]] = {}
-    aliases: dict[str, list[dict[str, str]]] = {}
-    with open(path, encoding="utf-8") as handle:
-        for line in handle:
-            line = line.rstrip("\n")
-            if line.startswith("#"):
-                if OMIM_SYMBOL_COLUMN in line:
-                    header = [c.strip() for c in line.lstrip("# ").split("\t")]
-                continue
-            if header is None:
-                raise LookupSchemaError(f"{path}: no genemap2 header line")
-            cells = line.split("\t")
-            row = dict(zip(header, cells, strict=False))
-            symbol = row.get(OMIM_SYMBOL_COLUMN, "").strip()
-            entries = parse_omim_phenotypes(row.get(OMIM_PHENOTYPE_COLUMN, ""))
-            if symbol:
-                omim.setdefault(symbol, []).extend(entries)
-            for alias in row.get(OMIM_ALIASES_COLUMN, "").split(","):
-                if alias.strip():
-                    aliases.setdefault(alias.strip(), []).extend(entries)
-    # Baseline: a symbol that is not an approved symbol in genemap2 (for
-    # example GBA, now GBA1) falls back to the rows listing it as an alias.
-    for alias, entries in aliases.items():
-        omim.setdefault(alias, entries)
-    return omim
-
-
 def load_default_transcripts(path: Path) -> dict[str, set[str]]:
     """Read DefaultTranscript.tsv into gene -> unversioned accessions.
 
@@ -533,36 +313,122 @@ def load_default_transcripts(path: Path) -> dict[str, set[str]]:
     return out
 
 
-class LookupTables:
-    """All lookups for one data directory.
+def clinvar_conflict_text(sig: str, conf: str) -> str:
+    """Return the ClinVar text of a VCF record as the legacy table writes it.
 
-    Use as a context manager so the tabix files are closed.
+    ``CLNSIG`` underscores become spaces and ``|`` becomes ``; `` (the
+    ``variant_summary`` style). A conflict gets the submitter counts from
+    ``CLNSIGCONF``, for example ``[V(1)|LB(1)]``; the summary page reads a
+    ``P(`` or ``LP(`` count there as a note.
+
+    Args:
+        sig: ``CLNSIG`` value(s) joined by ``|``.
+        conf: ``CLNSIGCONF`` value(s) joined by ``|``, or ``""``.
     """
+    # Secondary values carry a leading underscore (``Pathogenic|_risk_factor``).
+    text = "; ".join(
+        v.strip("_").replace("_", " ") for v in sig.split("|") if v.strip("_")
+    )
+    if not conf or not text.startswith("Conflicting"):
+        return text
+    counts = []
+    for item in conf.split("|"):
+        name, _, count = item.partition("(")
+        short = CLINVAR_SHORT.get(name, name.replace("_", " "))
+        counts.append(f"{short}({count}" if count else short)
+    return f"{text}[{'|'.join(counts)}]"
 
-    def __init__(
-        self,
-        layout: DataLayout,
-        clinvar_columns: Mapping[str, Sequence[str]] = CLINVAR_COLUMNS,
-        taiwan_columns: Mapping[str, Sequence[str]] = TAIWAN_BIOBANK_COLUMNS,
-    ) -> None:
-        """Open the tables named by ``layout``.
+
+def _info_text(value: object) -> str:
+    """Join a pysam INFO value (scalar or tuple) with ``|``."""
+    if value is None:
+        return ""
+    if isinstance(value, tuple):
+        return "|".join(str(v) for v in value)
+    return str(value)
+
+
+class ClinVarVcf:
+    """The NCBI ClinVar VCF (``clinvar.vcf.gz`` with ``.tbi``)."""
+
+    def __init__(self, path: Path) -> None:
+        """Open the VCF.
 
         Args:
-            layout: Data directory layout.
-            clinvar_columns: Candidate header names for ClinVar.tsv.gz.
-            taiwan_columns: Candidate header names for the Taiwan Biobank
-                table.
+            path: Bgzip VCF with ``CLNSIG`` (contigs ``1``..``MT``).
         """
-        self.clinvar = VariantTable(layout.clinvar, clinvar_columns)
-        self.taiwan = AlleleFreqTable(layout.taiwan_biobank, taiwan_columns)
-        self.hgmd = pysam.VariantFile(str(layout.hgmd))
-        self.genes = GeneTables(
-            panels=load_panel_list(layout.panel_list),
-            omim=load_genemap2(layout.genemap2),
-            default_transcripts=load_default_transcripts(
-                layout.default_transcript
-            ),
+        self.path = path
+        self._vcf = pysam.VariantFile(str(path))
+
+    def close(self) -> None:
+        """Close the file."""
+        self._vcf.close()
+
+    def query(
+        self, chrom: str, pos: int, ref: str, alt: str
+    ) -> list[dict[str, str]]:
+        """Return ``clinvar`` and ``clinvar_vid`` of matching records.
+
+        A record matches when its minimal allele equals the query's. Records
+        without ``CLNSIG`` (for example oncogenicity-only ones) are skipped.
+        """
+        target = minimal_allele(pos, ref, alt)
+        window = (max(0, pos - 2), pos + len(ref) + 2)
+        rows = []
+        for rec in _fetch_first(self._vcf.fetch, chrom, *window):
+            sig = _info_text(rec.info.get("CLNSIG"))
+            if not sig:
+                continue
+            for rec_alt in rec.alts or ():
+                if minimal_allele(rec.pos, rec.ref, rec_alt) == target:
+                    conf = _info_text(rec.info.get("CLNSIGCONF"))
+                    rows.append(
+                        {
+                            "clinvar": clinvar_conflict_text(sig, conf),
+                            "clinvar_vid": rec.id or "",
+                        }
+                    )
+        return rows
+
+
+def _open_clinvar(path: Path) -> ClinVarVcf | VariantTable:
+    """Open ClinVar as a VCF (``.vcf.gz``) or as the legacy table."""
+    if path.name.endswith((".vcf.gz", ".vcf.bgz")):
+        return ClinVarVcf(path)
+    return VariantTable(path, CLINVAR_COLUMNS)
+
+
+class LookupTables:
+    """The variant lookups of the given sources.
+
+    Use as a context manager so the tabix files are closed. A source that is
+    not given returns empty values.
+    """
+
+    def __init__(self, sources: Sources) -> None:
+        """Open the tables of ``sources``.
+
+        Args:
+            sources: Run sources; ``clinvar``, ``hgmd``, ``taiwan_biobank``
+                and ``default_transcripts`` are used when given.
+        """
+        self.clinvar = (
+            _open_clinvar(sources.clinvar) if sources.clinvar else None
         )
+        self.taiwan = (
+            AlleleFreqTable(sources.taiwan_biobank, TAIWAN_BIOBANK_COLUMNS)
+            if sources.taiwan_biobank
+            else None
+        )
+        self.hgmd = (
+            pysam.VariantFile(str(sources.hgmd)) if sources.hgmd else None
+        )
+        defaults = (
+            load_default_transcripts(sources.default_transcripts)
+            if sources.default_transcripts
+            else {}
+        )
+        self.default_accessions: set[str] = set().union(*defaults.values())
 
     def __enter__(self) -> LookupTables:
         """Return self."""
@@ -574,24 +440,25 @@ class LookupTables:
 
     def close(self) -> None:
         """Close the tabix files."""
-        self.clinvar.close()
-        self.taiwan.close()
-        self.hgmd.close()
+        for table in (self.clinvar, self.taiwan, self.hgmd):
+            if table is not None:
+                table.close()
 
     def hgmd_class(self, chrom: str, pos: int, ref: str, alt: str) -> str:
         """Return the HGMD variant class (``DM``, ``DM?``, ...) or ``""``.
 
         Matching is on position and alleles after minimal normalisation.
         """
+        if self.hgmd is None:
+            return ""
         target = minimal_allele(pos, ref, alt)
         window = (max(0, pos - 2), pos + len(ref) + 2)
         for rec in _fetch_first(self.hgmd.fetch, chrom, *window):
             for rec_alt in rec.alts or ():
                 if minimal_allele(rec.pos, rec.ref, rec_alt) == target:
-                    value = rec.info.get(HGMD_CLASS_KEY, "")
-                    if isinstance(value, tuple):
-                        value = ",".join(str(v) for v in value)
-                    return str(value)
+                    return _info_text(rec.info.get(HGMD_CLASS_KEY, "")).replace(
+                        "|", ","
+                    )
         return ""
 
     def variant_fields(
@@ -599,17 +466,20 @@ class LookupTables:
     ) -> dict[str, str]:
         """Return ClinVar, ClinVar_VID, Taiwan Biobank and HGMD values.
 
-        The first matching row of each table is used; missing values are
-        empty strings.
+        The first matching row of each table is used; missing values and
+        sources that are not given are empty strings.
 
         Returns:
             Dict with ``clinvar``, ``clinvar_vid``, ``taiwan_biobank`` and
             ``hgmd_class``.
         """
-        clinvar = self.clinvar.query(chrom, pos, ref, alt)
+        clinvar = (
+            self.clinvar.query(chrom, pos, ref, alt) if self.clinvar else []
+        )
+        taiwan = self.taiwan.query(chrom, pos, ref, alt) if self.taiwan else ""
         return {
             "clinvar": clinvar[0]["clinvar"] if clinvar else "",
             "clinvar_vid": clinvar[0]["clinvar_vid"] if clinvar else "",
-            "taiwan_biobank": self.taiwan.query(chrom, pos, ref, alt),
+            "taiwan_biobank": taiwan,
             "hgmd_class": self.hgmd_class(chrom, pos, ref, alt),
         }

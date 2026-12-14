@@ -8,16 +8,17 @@ from pathlib import Path
 import pysam
 import pytest
 
-from paralog2viewer.datalayout import DataLayout
 from paralog2viewer.lookups import (
     CLINVAR_COLUMNS,
+    ClinVarVcf,
     LookupSchemaError,
     LookupTables,
     VariantTable,
+    clinvar_conflict_text,
     load_default_transcripts,
     minimal_allele,
-    parse_omim_phenotypes,
 )
+from paralog2viewer.sources import Sources
 
 CLINVAR = """\
 Chr\tPos\tRef\tAlt\tClinVar\tClinVar_VID
@@ -41,24 +42,14 @@ HGMD = """\
 chr6\t100\tCM1\tG\tA\t.\t.\tCLASS=DM
 chr6\t200\tCM2\tCT\tC\t.\t.\tCLASS=DM?
 """
-PANELS = """\
-Gene\tPanel
-CYP21A2\tPanel B
-CYP21A2\tPanel A
-TNXB\tPanel A
-"""
-PHENOS = (
-    "Adrenal hyperplasia, 201910 (3), Autosomal recessive; "
-    "Other, 100000 (3), Autosomal dominant, Autosomal recessive"
-)
-XL = "A, 1 (3), X-linked recessive; B, 2 (3), X-linked dominant"
-GENEMAP2 = f"""\
-# Copyright
-# Chromosome\tApproved Gene Symbol\tGene Symbols\tPhenotypes
-chr6\tCYP21A2\tCYP21A2, CYP21\t{PHENOS}
-chr6\tNOPHENO\tNOPHENO\t
-chrX\tIKBKG\tIKBKG, NEMO\t{XL}
-chr1\tGBA1\tGBA1, GBA\tG, 3 (3), Multifactorial, Autosomal recessive
+CLINVAR_VCF = """\
+##fileformat=VCFv4.1
+##INFO=<ID=CLNSIG,Number=.,Type=String,Description="sig">
+##INFO=<ID=CLNSIGCONF,Number=.,Type=String,Description="conf">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO
+6\t100\t111\tG\tA\t.\t.\tCLNSIG=Pathogenic/Likely_pathogenic
+6\t200\t222\tCT\tC\t.\t.\tCLNSIG=Conflicting_classifications_of_pathogenicity;CLNSIGCONF=Uncertain_significance(1)|Likely_benign(2)
+6\t300\t333\tA\tT\t.\t.\t.
 """
 DEFAULTS = """\
 Gene\tTranscript
@@ -72,26 +63,29 @@ def _index(path: Path, **kwargs: object) -> None:
     pysam.tabix_index(str(path), force=True, **kwargs)  # type: ignore[arg-type]
 
 
-def make_profile(profile: Path) -> None:
-    """Write all profile tables of the data layout into ``profile``."""
-    profile.mkdir(parents=True)
+def make_sources(root: Path) -> Sources:
+    """Write the synthetic tables into ``root``; return them as sources."""
+    root.mkdir(parents=True)
     tsv = {"seq_col": 0, "start_col": 1, "end_col": 1, "line_skip": 1}
-    (profile / "ClinVar.tsv").write_text(CLINVAR)
-    _index(profile / "ClinVar.tsv", **tsv)
-    (profile / "TaiwanBioBank_GRCh38.freq-only.tsv").write_text(TAIWAN)
-    _index(profile / "TaiwanBioBank_GRCh38.freq-only.tsv", **tsv)
-    (profile / "HGMD_Pro_hg38.vcf").write_text(HGMD)
-    _index(profile / "HGMD_Pro_hg38.vcf", preset="vcf")
-    (profile / "PanelList.tsv").write_text(PANELS)
-    (profile / "genemap2.txt").write_text(GENEMAP2)
-    (profile / "DefaultTranscript.tsv").write_text(DEFAULTS)
+    (root / "ClinVar.tsv").write_text(CLINVAR)
+    _index(root / "ClinVar.tsv", **tsv)
+    (root / "TaiwanBioBank_GRCh38.tsv").write_text(TAIWAN)
+    _index(root / "TaiwanBioBank_GRCh38.tsv", **tsv)
+    (root / "HGMD_Pro_hg38.vcf").write_text(HGMD)
+    _index(root / "HGMD_Pro_hg38.vcf", preset="vcf")
+    (root / "DefaultTranscript.tsv").write_text(DEFAULTS)
+    return Sources(
+        clinvar=root / "ClinVar.tsv.gz",
+        taiwan_biobank=root / "TaiwanBioBank_GRCh38.tsv.gz",
+        hgmd=root / "HGMD_Pro_hg38.vcf.gz",
+        default_transcripts=root / "DefaultTranscript.tsv",
+    )
 
 
 @pytest.fixture
 def tables(tmp_path: Path):
-    """Open lookup tables on the synthetic profile."""
-    make_profile(tmp_path / "profile")
-    with LookupTables(DataLayout(tmp_path)) as opened:
+    """Open lookup tables on the synthetic sources."""
+    with LookupTables(make_sources(tmp_path / "src")) as opened:
         yield opened
 
 
@@ -171,32 +165,35 @@ def test_clinvar_ignores_non_grch38_rows(tmp_path: Path) -> None:
     clinvar.close()
 
 
-def test_gene_info(tables: LookupTables) -> None:
-    info = tables.genes.gene_info(["CYP21A2", "TNXB", "UNKNOWN"])
-    # Sorted within a gene; not deduplicated across genes.
-    assert info["panel"] == "Panel A,Panel B,Panel A"
-    assert info["phenotypes"] == PHENOS
-    assert info["inheritance"] == "AD, AR"
-    assert tables.genes.gene_info([]) == {
-        "panel": "",
-        "phenotypes": "",
-        "inheritance": "",
-    }
+def test_clinvar_vcf_text_and_conflict_counts(tmp_path: Path) -> None:
+    (tmp_path / "clinvar.vcf").write_text(CLINVAR_VCF)
+    _index(tmp_path / "clinvar.vcf", preset="vcf")
+    sources = Sources(clinvar=tmp_path / "clinvar.vcf.gz")
+    with LookupTables(sources) as tables:
+        assert isinstance(tables.clinvar, ClinVarVcf)
+        got = tables.variant_fields("chr6", 100, "G", "A")
+        assert got["clinvar"] == "Pathogenic/Likely pathogenic"
+        assert got["clinvar_vid"] == "111"
+        assert tables.variant_fields("chr6", 200, "CT", "C")["clinvar"] == (
+            "Conflicting classifications of pathogenicity[V(1)|LB(2)]"
+        )
+        # A record without CLNSIG is not a ClinVar classification.
+        assert tables.variant_fields("chr6", 300, "A", "T")["clinvar"] == ""
 
 
-def test_gene_info_alias_x_linked_and_joins(tables: LookupTables) -> None:
-    # GBA is only an alias in genemap2: it falls back to the GBA1 row.
-    gba = tables.genes.gene_info(["GBA"])
-    assert gba["phenotypes"] == "G, 3 (3), Multifactorial, Autosomal recessive"
-    assert gba["inheritance"] == "AR, Multi"
-    # XL accompanies XLR/XLD; order XLR, XLD, XL; genes join with ", ".
-    both = tables.genes.gene_info(["IKBKG", "GBA"])
-    assert both["inheritance"] == "AR, Multi, XLR, XLD, XL"
-    assert both["phenotypes"] == (
-        f"{XL}, G, 3 (3), Multifactorial, Autosomal recessive"
+def test_clinvar_conflict_text_secondary_values() -> None:
+    assert clinvar_conflict_text("Pathogenic|_risk_factor", "") == (
+        "Pathogenic; risk factor"
     )
-    # An approved symbol with no phenotype is not replaced by an alias.
-    assert tables.genes.gene_info(["NOPHENO"])["phenotypes"] == ""
+    assert clinvar_conflict_text("Benign", "Benign(3)") == "Benign"
+
+
+def test_missing_sources_give_empty_values(tmp_path: Path) -> None:
+    with LookupTables(Sources()) as tables:
+        assert set(tables.variant_fields("chr6", 100, "G", "A").values()) == {
+            ""
+        }
+        assert tables.default_accessions == set()
 
 
 def test_default_transcripts_ignore_version_and_header(
@@ -207,18 +204,6 @@ def test_default_transcripts_ignore_version_and_header(
     assert load_default_transcripts(path) == {
         "CYP21A2": {"NM_000500"},
         "TNXB": {"NM_019105", "ENST00000375244"},
-    }
-
-
-def test_parse_omim_phenotypes_unparsed_entry_kept() -> None:
-    out = parse_omim_phenotypes("Weird text; Name, 123456 (3)")
-    assert out[0]["name"] == "Weird text"
-    assert out[1] == {
-        "text": "Name, 123456 (3)",
-        "name": "Name",
-        "mim": "123456",
-        "mapping_key": "3",
-        "inheritance": "",
     }
 
 

@@ -45,21 +45,6 @@ class DataLayout:
         return self.root / "vep_cache"
 
     @property
-    def vep_plugins(self) -> Path:
-        """VEP plugin code directory."""
-        return self.root / "vep_cache" / "plugins"
-
-    @property
-    def maxentscan(self) -> Path:
-        """MaxEntScan plugin data directory."""
-        return self.root / "maxentscan"
-
-    @property
-    def alphamissense(self) -> Path:
-        """AlphaMissense table (bgzip, tabix-indexed)."""
-        return self.root / "alphamissense" / "AlphaMissense_hg38.tsv.gz"
-
-    @property
     def annovar_humandb(self) -> Path:
         """ANNOVAR database directory with only the databases in use."""
         return self.root / "annovar_humandb"
@@ -71,13 +56,18 @@ class DataLayout:
 
     @property
     def profile(self) -> Path:
-        """Directory with the former MViewer profile tables."""
+        """Directory with the variant tables (ClinVar, HGMD, Taiwan Biobank)."""
         return self.root / "profile"
 
     @property
     def clinvar(self) -> Path:
-        """ClinVar table (bgzip, tabix-indexed)."""
+        """Legacy ClinVar table (bgzip, tabix-indexed)."""
         return self.profile / "ClinVar.tsv.gz"
+
+    @property
+    def clinvar_vcf(self) -> Path:
+        """NCBI ClinVar VCF subset (bgzip, tabix-indexed)."""
+        return self.profile / "clinvar.vcf.gz"
 
     @property
     def taiwan_biobank(self) -> Path:
@@ -88,16 +78,6 @@ class DataLayout:
     def hgmd(self) -> Path:
         """HGMD Professional hg38 VCF (bgzip, tabix-indexed)."""
         return self.profile / "HGMD_Pro_hg38.vcf.gz"
-
-    @property
-    def genemap2(self) -> Path:
-        """OMIM genemap2 table."""
-        return self.profile / "genemap2.txt"
-
-    @property
-    def panel_list(self) -> Path:
-        """Gene panel list."""
-        return self.profile / "PanelList.tsv"
 
     @property
     def default_transcript(self) -> Path:

@@ -3,11 +3,12 @@
 
 Standard library only. The page is self-contained: figures are embedded as
 base64 (the exact JPEG files of ``figures/``) and set on the first toggle
-of a gene fold. Nothing here changes the VCF, the table or the figures.
+of a gene fold.
 
 Inputs, all produced by the run: ``split_audit.json`` (genes, haplotypes,
-reads), the Paraphase JSON (``total_cn``), the 365-column table, the
-known-variant hits of ``plot.known_hits``, ``rccx_calls.tsv``, the figure
+reads), the Paraphase JSON (``total_cn``), the variant rows of
+:mod:`paralog2viewer.report_rows`, the annotation sources that were given,
+the known-variant hits of ``plot.known_hits``, ``rccx_calls.tsv``, the figure
 files and the failure messages of the run.
 """
 
@@ -15,13 +16,11 @@ from __future__ import annotations
 
 import base64
 import collections
-import csv
 import datetime
-import gzip
 import html
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from paralog2viewer.annotate import (
@@ -103,8 +102,7 @@ def _clinvar_values(row: Mapping[str, str]) -> set[str]:
     """ClinVar classes of a row; empty when ClinVar reports a conflict."""
     if row.get("ClinVar", "").startswith(CONFLICT):
         return set()
-    values = (row.get("ClinVar", ""), row.get("ClinVar_SIG", ""))
-    return {v.strip().replace(" ", "_") for v in values}
+    return {row.get("ClinVar", "").strip().replace(" ", "_")}
 
 
 def clinvar_plp(row: Mapping[str, str]) -> bool:
@@ -149,30 +147,31 @@ def flag_reasons(row: Mapping[str, str]) -> list[str]:
     clinvar = row.get("ClinVar", "")
     inter = intervar_class(row.get("InterVar", ""))
     if clinvar_plp(row):
-        reasons.append(
-            f"ClinVar {clinvar.strip() or row.get('ClinVar_SIG', '')}"
-        )
+        reasons.append(f"ClinVar {clinvar.strip()}")
     elif clinvar.startswith(CONFLICT) and re.search(r"\[(P|LP)\(", clinvar):
         reasons.append(f"ClinVar {clinvar.strip()} (a note, not P/LP)")
     if intervar_plp(row):
         reasons.append(f"InterVar {inter}")
     if hgmd_class(row) in HGMD_P | HGMD_LP:
         reasons.append(f"HGMD {hgmd_class(row)}")
-    freq = _number(row.get("Max Allele Freq"))
-    freq = 0.0 if freq is None else freq
+    raw = _number(row.get("Max Allele Freq"))
+    # No frequency source: the allele counts as rare, and the reason says
+    # the frequency was not assessed rather than showing a 0.
+    freq = 0.0 if raw is None else raw
+    af = f"AF {freq:g}" if raw is not None else "AF not assessed"
     rare = freq < RARE_AF
     terms = set(re.split(r"[;,&]", row.get("Consequence", "")))
     impact = sorted(terms & set(HIGH_IMPACT))
     if impact and rare:
-        reasons.append(f"high impact {', '.join(impact)}; AF {freq:g}")
+        reasons.append(f"high impact {', '.join(impact)}; {af}")
     vus = "uncertain" in inter.lower() or "uncertain" in clinvar.lower()
     if vus and rare:
         revel = _number(row.get("REVEL_score"))
         cadd = _number(row.get("CADD_phred"))
         if revel is not None and revel > REVEL_MIN:
-            reasons.append(f"VUS REVEL {revel:g}; AF {freq:g}")
+            reasons.append(f"VUS REVEL {revel:g}; {af}")
         if cadd is not None and cadd > CADD_MIN:
-            reasons.append(f"VUS CADD {cadd:g}; AF {freq:g}")
+            reasons.append(f"VUS CADD {cadd:g}; {af}")
     return reasons
 
 
@@ -201,17 +200,6 @@ def _site(chrom: str, pos: int, ref: str, alt: str) -> tuple:
 
 
 # ----------------------------------------------------------------- inputs
-
-
-def load_table(path: Path | str | None) -> Iterator[dict[str, str]]:
-    """Yield rows of the 365-column table (gzip or plain; ``#`` skipped)."""
-    if not path or not Path(path).is_file():
-        return
-    path = Path(path)
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8", newline="") as handle:
-        lines = (ln for ln in handle if not ln.startswith("#"))
-        yield from csv.DictReader(lines, delimiter="\t")
 
 
 def _read_json(path: Path) -> dict:
@@ -260,7 +248,8 @@ def build_model(
     version: str,
     work_dir: Path,
     failures: Mapping[str, str],
-    table_path: Path | str | None = None,
+    rows: Iterable[Mapping[str, str]] = (),
+    assessed: Mapping[str, bool] | None = None,
     paraphase_json: Path | None = None,
     known_hits: Sequence[tuple] = (),
     hap_symbol: Mapping[str, str] | None = None,
@@ -277,7 +266,9 @@ def build_model(
             ``rccx_calls.tsv``).
         failures: ``RunResult.failures`` (step or ``haplotype <HP>`` ->
             message).
-        table_path: Published 365-column table; None gives no variants.
+        rows: Variant rows (:func:`report_rows.report_rows`).
+        assessed: Source label -> whether it was given
+            (:meth:`Sources.assessed`); None means all were given.
         paraphase_json: Paraphase JSON (``total_cn`` per region).
         known_hits: ``plot.known_hits`` tuples (gene, chrom, pos, ref, alt,
             label, hgvs, reference).
@@ -362,9 +353,7 @@ def build_model(
             gene["notes"].append(f"failed: {text}")
         steps.append(text)
 
-    _attach_variants(
-        genes, table_path, region_of, known_hits, hap_symbol, roles
-    )
+    _attach_variants(genes, rows, region_of, known_hits, hap_symbol, roles)
     _attach_figures(genes, figures_dir)
 
     # P, then LP, then notes (flag and CN notes, failures), then name.
@@ -402,12 +391,13 @@ def build_model(
         "overall": overall,
         "has_rccx": has_rccx,
         "figures_dir": figures_dir,
+        "assessed": dict(assessed) if assessed is not None else {},
     }
 
 
 def _attach_variants(
     genes: dict[str, dict],
-    table_path: Path | str | None,
+    rows: Iterable[Mapping[str, str]],
     region_of: Mapping[str, str],
     known_hits: Sequence[tuple],
     hap_symbol: Mapping[str, str],
@@ -425,7 +415,7 @@ def _attach_variants(
             (gene.upper(), f"known variant {label} ({hgvs}; {reference})")
         )
     counted: set[tuple] = set()
-    for row in load_table(table_path):
+    for row in rows:
         hap = row.get("Genotype", "")
         name = _region_of(hap, region_of)
         gene = genes.get(name)
@@ -502,7 +492,7 @@ white-space:nowrap;margin-right:.25rem}
 button.t{cursor:pointer}button.t[aria-pressed=true]{outline:2px solid var(--fg);
 outline-offset:1px}
 .t.P{background:#CC0000;color:#fff}.t.LP{background:#E69F00}.t.note{background:#F0E442}
-td.fl,td.nw{white-space:nowrap}th.cg{width:11rem}th.cf{width:12rem}
+td.fl,td.nw{white-space:nowrap}td.na{color:var(--mut);font-style:italic}th.cg{width:11rem}th.cf{width:12rem}
 th.cn{width:8rem}td.fi{color:var(--fg)}tr.g.none td{color:var(--mut)}
 tr.g.none td.red{color:var(--red)}
 tr.g{cursor:pointer}tr.g:hover{background:var(--card)}
@@ -640,12 +630,36 @@ def _aa_short(row: Mapping[str, str]) -> str:
     return " ".join(parts)
 
 
-def _flag_table(gene: Mapping) -> str:
+def _source_cell(text: str, given: bool) -> str:
+    """Cell of one evidence source: its value, ``-``, or "not assessed"."""
+    if not given:
+        return '<td class="nw na">not assessed</td>'
+    return _cell(text or "-", cls="nw")
+
+
+def _other_reasons(reasons: Sequence[str]) -> str:
+    """Reasons other than the ClinVar, InterVar and HGMD classes."""
+    return "; ".join(
+        r
+        for r in reasons
+        if not r.startswith(("ClinVar ", "InterVar ", "HGMD "))
+    )
+
+
+def _flag_table(gene: Mapping, assessed: Mapping[str, bool]) -> str:
     """Flagged variants of one gene; one line per variant and locus.
 
     The same variant on several haplotypes of one locus role is one row
-    with the haplotype names joined.
+    with the haplotype names joined. ClinVar, HGMD and ACMG each have a
+    column; a source that was not given reads "not assessed".
     """
+    given = {
+        name: next((v for k, v in assessed.items() if k.startswith(name)), True)
+        for name in ("VEP", "Taiwan", "ClinVar", "HGMD", "ACMG")
+    }
+    # AF comes from VEP and Taiwan Biobank; REVEL and CADD from ANNOVAR's
+    # dbNSFP, which is given with the ACMG pair.
+    given["AF"] = given["VEP"] or given["Taiwan"]
     cols = (
         "Tier",
         "Locus",
@@ -655,7 +669,10 @@ def _flag_table(gene: Mapping) -> str:
         "Haplotypes",
         "AF",
         "REVEL/CADD",
-        "Evidence",
+        "ClinVar",
+        "HGMD",
+        "ACMG",
+        "Other evidence",
     )
     groups: dict[tuple, dict] = {}
     for row in gene["flagged"]:
@@ -672,7 +689,8 @@ def _flag_table(gene: Mapping) -> str:
         :MAX_FLAG_ROWS
     ]:
         row = group["row"]
-        full = row.get("AAChange") or row.get("AAChange.refgene", "")
+        full = row.get("AAChange", "")
+        acmg = intervar_class(row.get("InterVar", ""))
         cells = (
             f'<td class="nw"><span class="t {tier}">{tier}</span></td>',
             _cell(role, cls="nw"),
@@ -685,19 +703,22 @@ def _flag_table(gene: Mapping) -> str:
                 ),
                 cls="nw",
             ),
-            _cell(row.get("Max Allele Freq", ""), cls="nw"),
-            _cell(
+            _source_cell(row.get("Max Allele Freq", ""), given["AF"]),
+            _source_cell(
                 f"{row.get('REVEL_score', '')}/{row.get('CADD_phred', '')}",
-                cls="nw",
+                given["ACMG"],
             ),
-            _cell("; ".join(reasons)),
+            _source_cell(row.get("ClinVar", "").strip(), given["ClinVar"]),
+            _source_cell(hgmd_class(row), given["HGMD"]),
+            _source_cell(acmg, given["ACMG"]),
+            _cell(_other_reasons(reasons)),
         )
         rows.append(
             f'<tr class="v" data-tier="{tier}">' + "".join(cells) + "</tr>"
         )
     more = len(groups) - MAX_FLAG_ROWS
     tail = (
-        f'<p class="note">{more} more flagged rows in the table.</p>'
+        f'<p class="note">{more} more flagged rows not listed.</p>'
         if more > 0
         else ""
     )
@@ -733,7 +754,7 @@ def _figure(path: Path, ident: str, lazy: bool = True) -> str:
     )
 
 
-def _gene_rows(index: int, gene: Mapping) -> str:
+def _gene_rows(index: int, gene: Mapping, assessed: Mapping[str, bool]) -> str:
     """One table row per gene plus its hidden detail row."""
     body = []
     if gene["notes"]:
@@ -743,9 +764,9 @@ def _gene_rows(index: int, gene: Mapping) -> str:
             + "</ul>"
         )
     if gene["flagged"]:
-        body.append(_flag_table(gene))
+        body.append(_flag_table(gene, assessed))
     other = gene["variants"] - len(gene["flagged"])
-    body.append(f'<p class="note">{other} other variants in the table.</p>')
+    body.append(f'<p class="note">{other} other variants, not flagged.</p>')
     for number, path in enumerate(gene["figures"]):
         body.append(_figure(path, f"f{index}_{number}"))
     if not gene["figures"]:
@@ -796,6 +817,20 @@ def _rccx_section(model: Mapping) -> str:
     return "".join(out)
 
 
+def _sources_line(assessed: Mapping[str, bool], missing: Sequence[str]) -> str:
+    """Footer line: sources used, and those not assessed."""
+    if not assessed:
+        return ""
+    used = [name for name, given in assessed.items() if given]
+    text = f"Sources used: {_e(', '.join(used) or 'none')}. "
+    if missing:
+        text += (
+            f"<strong>Not assessed: {_e(', '.join(missing))}</strong>; an "
+            "empty flag list does not mean these sources found nothing. "
+        )
+    return text + "<br>"
+
+
 def render_html(model: Mapping) -> str:
     """Render the page from ``build_model`` output."""
     genes = model["genes"]
@@ -808,12 +843,24 @@ def render_html(model: Mapping) -> str:
         seen.append(
             f"no haplotypes: {len(model['no_haps'])} genes (listed below)"
         )
+    assessed = model.get("assessed", {})
+    rows = "".join(_gene_rows(i, g, assessed) for i, g in enumerate(genes))
+    missing = [name for name, given in assessed.items() if not given]
+    plp_sources = [
+        name
+        for name, given in assessed.items()
+        if given and name.startswith(("ClinVar", "HGMD", "ACMG"))
+    ]
+    if assessed and not plp_sources:
+        seen.insert(
+            0,
+            "P/LP not assessed: no ClinVar, HGMD or ACMG source was given",
+        )
     bar_items = "".join(f"<li>{_red(x)}</li>" for x in seen)
-    rows = "".join(_gene_rows(i, g) for i, g in enumerate(genes))
     const = (
-        "Tier: P and LP = ClinVar, InterVar or HGMD Pathogenic or Likely "
-        "pathogenic (any P makes P; HGMD DM is P, DM? is LP); note = any "
-        "other flag: known "
+        "Tier: P and LP = ClinVar, ACMG (InterVar) or HGMD Pathogenic or "
+        "Likely pathogenic (any P makes P; HGMD DM is P, DM? is LP); note = "
+        "any other flag: known "
         "gene/pseudogene variant on a carrier haplotype of the functional "
         f"gene; high impact ({', '.join(HIGH_IMPACT)}) with Max Allele Freq "
         f"&lt; {RARE_AF:g}; VUS with REVEL &gt; {REVEL_MIN:g} or CADD_phred "
@@ -842,9 +889,8 @@ def render_html(model: Mapping) -> str:
         '<th class="n cn">Variants</th></tr>'
         f"{rows}</table></div>"
         f"{_no_haps_section(model)}{_rccx_section(model)}"
-        f'<footer class="note">{const}<br>Files: {sample}.paralog.vcf.gz, '
-        f"{sample}.paralog.tsv.gz. Figures are embedded as JPEG (150 dpi); "
-        "each has a Download link."
+        f'<footer class="note">{const}<br>{_sources_line(assessed, missing)}'
+        "Figures are embedded as JPEG (150 dpi); each has a Download link."
         f"</footer><script>{_JS}</script></body></html>"
     )
 

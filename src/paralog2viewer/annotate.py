@@ -8,56 +8,38 @@ Flow of :func:`annotate_alleles`:
    sequence alleles go to ``small.vcf``; symbolic and breakend alleles go to
    ``symbolic.vcf``.
 2. A SQLite cache (:class:`RecordCache`) returns finished records keyed by
-   (allele key, SHA-256 of the data manifest, record schema version and
+   (allele key, :meth:`Sources.fingerprint`, record schema version and
    paralog2viewer version). Only missing alleles continue.
-3. VEP (small variants with ``--hgvs``) and ANNOVAR ``-vcfinput`` run at the
-   same time in two threads; InterVar runs after ANNOVAR; symbolic alleles
-   go through VEP only, after the small-variant VEP run.
-4. Records are joined and stored; ``W/annotation/records.jsonl.gz`` has one
+3. With ``--vep-cache``, VEP annotates small variants (``--hgvs``) and then
+   symbolic alleles. With ``--annovar`` and ``--intervar``, ANNOVAR runs on
+   the small variants (only the databases InterVar reads, plus dbNSFP for
+   REVEL and CADD) and InterVar gives the ACMG class. The two branches run
+   at the same time in two threads.
+4. ClinVar, HGMD and Taiwan Biobank are looked up by position and allele
+   (:mod:`paralog2viewer.lookups`). ``W/annotation/records.jsonl.gz`` has one
    JSON object per allele in the order of first appearance in the merged VCF.
 
-Record schema (``RECORD_FIELDS``; every key is always present; absent values
-are ``""``, ``[]`` or ``{}``):
+Record schema (``RECORD_FIELDS``; every key is always present; a source that
+was not given leaves ``""``, ``None`` or ``[]``):
 
 * ``allele_key``, ``chrom``, ``pos`` (1-based), ``ref``, ``alt``,
   ``symbolic`` (bool).
-* ``annovar``: dict of ANNOVAR native column name -> string, in file order:
-  Chr, Start, End, Ref, Alt, then the protocol columns, without the
-  ``Otherinfo*`` columns (those are per haplotype, not per allele). Native
-  names differ in case from ``mviewer_header.tsv`` (for example
-  ``Func.refGene`` versus ``Func.refgene``); match case-insensitively.
-  Empty ``{}`` for symbolic alleles and for alleles ANNOVAR dropped.
-* ``intervar``: the InterVar summary string as written by InterVar (leading
-  space kept), ``intervar_class``: Pathogenic, Likely pathogenic, Uncertain
-  significance, Likely benign, Benign, or ``""``.
-* ``vep_variant``: dict of allele-level VEP fields (``Existing_variation``,
-  ``VARIANT_CLASS``, ``MAX_AF``, ``*_AF``, ``CLIN_SIG``, ``PUBMED`` ...).
-* ``vep_transcripts``: list of dicts, one per VEP output row, with
-  ``feature``, ``feature_type``, ``gene_id``, ``symbol``, ``consequence``
-  (VEP comma-separated terms; the baseline table uses ``;``), ``impact``,
-  ``biotype``, ``canonical``, ``mane_select``, ``mane_plus_clinical``,
-  ``exon`` (VEP ``n/total``), ``intron``, ``hgvsc``, ``hgvsp`` (VEP
-  strings with the transcript prefix), ``cdna_position``, ``cds_position``,
-  ``protein_position``, ``amino_acids``, ``codons``, and ``plugins`` (the
-  MaxEntScan_* and AlphaMissense ``am_class``/``am_pathogenicity`` keys).
-* ``clinvar``, ``clinvar_vid``, ``taiwan_biobank``, ``hgmd_class``:
-  position-and-allele lookups (:mod:`paralog2viewer.lookups`).
-* ``genes``: gene symbols used for the gene lookups (ANNOVAR refGene and
-  knownGene genes, else the chosen VEP symbol); ``panel``,
-  ``phenotypes``, ``inheritance``: PanelList/genemap2 strings.
-* Chosen transcript: ``transcript_source`` (``default_transcript``,
-  ``mane_select``, ``canonical_refseq``, ``canonical``, ``first_transcript``,
-  ``first_row`` or ``none``), ``consequence``, ``gene`` (symbol),
-  ``transcript``, ``exon``, ``hgvsc``, ``hgvsp``, ``am_class``,
-  ``am_pathogenicity``, ``maxentscan`` (dict).
+* ``vep_symbols``: distinct VEP gene symbols of transcript rows, in order.
+* Chosen transcript (:func:`choose_transcript`): ``transcript_source``,
+  ``consequence`` (VEP terms, ``;``-joined; symbolic alleles: the sorted union
+  over all rows), ``gene`` (symbol), ``transcript``, ``hgvsc``, ``hgvsp``.
+* ``max_af``: VEP ``MAX_AF`` (gnomAD v4.1 exome/genome and 1000 Genomes
+  populations), or None.
+* ``revel``, ``cadd_phred``: ANNOVAR dbNSFP ``REVEL_score`` and
+  ``CADD_phred`` (``""`` without ANNOVAR); ``annovar_genes``: refGene and
+  knownGene symbols; ``aachange_refgene``: ANNOVAR refGene amino-acid
+  change, used when VEP gives none.
+* ``intervar``: the InterVar summary string; ``intervar_class``:
+  Pathogenic, Likely pathogenic, Uncertain significance, Likely benign,
+  Benign, or ``""``.
+* ``clinvar``, ``clinvar_vid``, ``taiwan_biobank``, ``hgmd_class``.
 
 Coordinates are 1-based VCF coordinates of the normalized merged VCF.
-
-Not verified (see the final report of the task): whether VEP echoes the
-VCF ``ID`` in ``#Uploaded_variation`` (a Location+Allele fallback exists),
-VEP ``--mane``, ANNOVAR ``-thread``/``--maxgenethread`` (ported from
-the Nextflow version), the formats of the profile tables, and the
-DefaultTranscript.tsv layout.
 """
 
 from __future__ import annotations
@@ -76,12 +58,13 @@ from pathlib import Path
 import pysam
 
 from paralog2viewer import __version__, proc
-from paralog2viewer.datalayout import DataLayout, allele_key, bare_chrom
-from paralog2viewer.lookups import GeneTables, LookupTables
+from paralog2viewer.datalayout import allele_key, bare_chrom
+from paralog2viewer.lookups import LookupTables
+from paralog2viewer.sources import Sources
 
 LOGGER = logging.getLogger("paralog2viewer")
 
-RECORD_SCHEMA_VERSION = "3"
+RECORD_SCHEMA_VERSION = "4"
 # Cache key part: a code upgrade never reuses records of another version.
 CACHE_SCHEMA = f"{RECORD_SCHEMA_VERSION}+{__version__}"
 RECORD_FIELDS: tuple[str, ...] = (
@@ -91,29 +74,24 @@ RECORD_FIELDS: tuple[str, ...] = (
     "ref",
     "alt",
     "symbolic",
-    "annovar",
-    "intervar",
-    "intervar_class",
-    "vep_variant",
-    "vep_transcripts",
-    "clinvar",
-    "clinvar_vid",
-    "taiwan_biobank",
-    "hgmd_class",
-    "genes",
-    "panel",
-    "phenotypes",
-    "inheritance",
+    "vep_symbols",
     "transcript_source",
     "consequence",
     "gene",
     "transcript",
-    "exon",
     "hgvsc",
     "hgvsp",
-    "am_class",
-    "am_pathogenicity",
-    "maxentscan",
+    "max_af",
+    "revel",
+    "cadd_phred",
+    "annovar_genes",
+    "aachange_refgene",
+    "intervar",
+    "intervar_class",
+    "clinvar",
+    "clinvar_vid",
+    "taiwan_biobank",
+    "hgmd_class",
 )
 
 # Column of the VEP tab output that holds the VCF ID; a constant so the
@@ -125,30 +103,35 @@ VEP_CACHE_VERSION = "116"
 # output; its name in VEP 116 is not verified.
 VEP_ADDED_OPTIONS = ("--hgvs", "--mane")
 VEP_SYMBOLIC_OPTIONS = ("--canonical", "--numbers", "--mane")
-VEP_VARIANT_KEYS = (
-    "VARIANT_CLASS",
-    "MAX_AF",
-    "MAX_AF_POPS",
-    "AF",
-    "CLIN_SIG",
-    "SOMATIC",
-    "PHENO",
-    "PUBMED",
-    "VAR_SYNONYMS",
+# Databases InterVar reads (its config.ini ``database_names``), in that
+# order, with the ANNOVAR operation of each. dbNSFP also gives REVEL and
+# CADD. A versioned name (clinvar, dbnsfp) uses the newest
+# ``hg38_<name>*.txt`` found in humandb (:func:`annovar_protocol`).
+ANNOVAR_DATABASES: tuple[tuple[str, str], ...] = (
+    ("refGene", "g"),
+    ("esp6500siv2_all", "f"),
+    ("1000g2015aug_all", "f"),
+    ("avsnp147", "f"),
+    ("dbnsfp", "f"),
+    ("clinvar_", "f"),
+    ("gnomad_genome", "f"),
+    ("dbscsnv11", "f"),
+    ("rmsk", "r"),
+    ("ensGene", "g"),
+    ("knownGene", "g"),
 )
-VEP_PLUGIN_PREFIXES = ("MaxEntScan", "am_", "AlphaMissense")
+# InterVar reads the ``avsnp147`` column by name, so that one is not
+# versioned; dbnsfp and clinvar fields keep their names across versions.
+_VERSIONED = ("dbnsfp", "clinvar_")
+# Protocol name -> stem of its humandb file when the two differ.
+ANNOVAR_FILE_STEMS = {"1000g2015aug_all": "ALL.sites.2015_08"}
 
-ANNOVAR_PROTOCOLS = (
-    "refGene,1000g2015aug_all,1000g2015aug_afr,1000g2015aug_amr,"
-    "1000g2015aug_eas,1000g2015aug_eur,1000g2015aug_sas,exac03,"
-    "esp6500siv2_all,esp6500siv2_aa,esp6500siv2_ea,nci60,avsnp147,cosmic70,"
-    "clinvar_20240611,dbnsfp47a,gnomad_exome,gnomad_genome,dbscsnv11,rmsk,"
-    "ensGene,knownGene,kaviar_20150923,hrcr1,regsnpintron,"
-    "gene4denovo201907,icgc28,refGeneWithVer,gnomad41_exome,gnomad41_genome"
-)
-ANNOVAR_OPERATIONS = (
-    "g,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,f,r,g,g,f,f,f,f,f,g,f,f"
-)
+
+def annovar_file(name: str) -> str:
+    """Return the humandb file name of an ANNOVAR protocol name."""
+    return f"hg38_{ANNOVAR_FILE_STEMS.get(name, name)}.txt"
+
+
 # With -vcfinput -otherinfo, ANNOVAR writes zygosity, quality and depth as
 # Otherinfo1-3, then the original VCF columns CHROM, POS, ID, REF, ALT, ...
 OTHERINFO_VCF_START = 3
@@ -189,21 +172,17 @@ VEP_FORK = 8
 
 @dataclass(frozen=True)
 class ToolPaths:
-    """Locations of the annotators inside the container.
+    """Executables of the annotators.
 
     Attributes:
         vep: VEP executable.
         perl: Perl executable used for ANNOVAR.
-        annovar_dir: Directory with ``table_annovar.pl`` and friends.
         python: Python executable used for InterVar.
-        intervar: ``Intervar.py`` path.
     """
 
     vep: str = "vep"
     perl: str = "perl"
-    annovar_dir: str = "/opt/annovar"
     python: str = "python3"
-    intervar: str = "/opt/intervar/Intervar.py"
 
 
 @dataclass(frozen=True)
@@ -357,16 +336,12 @@ def sites_only_vcf(
 # --- cache -----------------------------------------------------------------
 
 
-def manifest_checksum(layout: DataLayout) -> str:
-    """Return the SHA-256 of ``manifest.json`` (the data version)."""
-    return hashlib.sha256(layout.manifest.read_bytes()).hexdigest()
-
-
 class RecordCache:
     """SQLite cache of finished records.
 
-    Keyed by (allele key, data manifest checksum, schema version and tool
-    version), so a data, schema or code change never returns stale records.
+    Keyed by (allele key, source fingerprint, schema version and tool
+    version), so a source, schema or code change never returns stale
+    records. The ``data_checksum`` column holds the source fingerprint.
     """
 
     def __init__(self, path: Path, data_checksum: str) -> None:
@@ -374,7 +349,7 @@ class RecordCache:
 
         Args:
             path: SQLite file.
-            data_checksum: SHA-256 of the data manifest.
+            data_checksum: :meth:`Sources.fingerprint` of the run.
         """
         path.parent.mkdir(parents=True, exist_ok=True)
         self._checksum = data_checksum
@@ -427,7 +402,7 @@ class RecordCache:
 
 
 def vep_command(
-    layout: DataLayout,
+    cache: Path,
     reference: Path,
     vcf: Path,
     output: Path,
@@ -435,10 +410,10 @@ def vep_command(
     symbolic: bool,
     tools: ToolPaths = ToolPaths(),
 ) -> list[str]:
-    """Return the VEP command line (ported, plus --hgvs).
+    """Return the VEP command line (offline, merged cache, tab output).
 
     Args:
-        layout: Data directory (cache, plugins, plugin data).
+        cache: VEP cache root (holds ``homo_sapiens_merged``).
         reference: Reference FASTA.
         vcf: Sites-only VCF.
         output: Output tab file.
@@ -456,37 +431,82 @@ def vep_command(
         cmd += ["--symbol", *VEP_SYMBOLIC_OPTIONS]
     else:
         cmd += [
-            "--sift", "b", "--polyphen", "b", "--ccds", "--symbol",
-            "--numbers", "--domains", "--regulatory", "--canonical",
-            "--protein", "--biotype", "--uniprot", "--tsl", "--appris",
-            "--gene_phenotype", "--af", "--af_1kg", "--af_gnomad",
-            "--max_af", "--pubmed", "--var_synonyms", "--variant_class",
+            "--symbol", "--numbers", "--canonical", "--biotype",
+            "--af_gnomad", "--af_1kg", "--max_af", "--variant_class",
             *VEP_ADDED_OPTIONS,
         ]  # fmt: skip
     cmd += ["--assembly", VEP_ASSEMBLY, "--force_overwrite"]
     if threads > 1:
         cmd += ["--fork", str(threads)]
     if not symbolic:
-        cmd += ["--use_given_ref"]
+        cmd += ["--use_given_ref", "--buffer_size", "262144"]
     cmd += [
-        "--dir", str(layout.vep_cache),
+        "--dir", str(cache),
         "--offline",
         "--fasta", str(reference),
         "--merged",
+        "--cache_version", VEP_CACHE_VERSION,
+        "--tab",
     ]  # fmt: skip
-    if not symbolic:
-        cmd += [
-            "--buffer_size", "262144",
-            "--dir_plugins", str(layout.vep_plugins),
-            "--plugin", f"MaxEntScan,{layout.maxentscan}",
-            "--plugin", f"AlphaMissense,file={layout.alphamissense}",
-        ]  # fmt: skip
-    cmd += ["--cache_version", VEP_CACHE_VERSION, "--tab"]
     return cmd
 
 
+def annovar_protocol(humandb: Path) -> tuple[str, str]:
+    """Return ANNOVAR ``-protocol`` and ``-operation`` for InterVar.
+
+    Every database of ``ANNOVAR_DATABASES`` found in ``humandb`` is used; a
+    versioned one (``dbnsfp``, ``clinvar_``) takes the newest
+    ``hg38_<name><version>.txt``. A run checks first that none is missing
+    (:func:`missing_annovar_databases`), because InterVar then reads a wrong
+    column; here a missing one is left out and logged.
+
+    Args:
+        humandb: ANNOVAR database directory.
+
+    Returns:
+        Comma-joined protocol and operation strings.
+    """
+    names, ops = [], []
+    for name, op in ANNOVAR_DATABASES:
+        if name in _VERSIONED:
+            found = sorted(
+                p.name.removeprefix("hg38_").removesuffix(".txt")
+                for p in humandb.glob(f"hg38_{name}*.txt")
+                if not p.name.endswith(("Mrna.fa", ".idx"))
+            )
+            found = [f for f in found if not f.endswith("Mrna")]
+            if not found:
+                LOGGER.warning("ANNOVAR database %s* not in %s", name, humandb)
+                continue
+            names.append(found[-1])
+        elif (humandb / annovar_file(name)).is_file():
+            names.append(name)
+        else:
+            LOGGER.warning("ANNOVAR database %s not in %s", name, humandb)
+            continue
+        ops.append(op)
+    return ",".join(names), ",".join(ops)
+
+
+def missing_annovar_databases(humandb: Path) -> list[str]:
+    """Return the ``ANNOVAR_DATABASES`` names that ``humandb`` lacks."""
+    missing = []
+    for name, _ in ANNOVAR_DATABASES:
+        if name in _VERSIONED:
+            found = [
+                p
+                for p in humandb.glob(f"hg38_{name}*.txt")
+                if not p.name.endswith("Mrna.txt")
+            ]
+        else:
+            found = [humandb / annovar_file(name)]
+        if not any(p.is_file() for p in found):
+            missing.append(name)
+    return missing
+
+
 def annovar_command(
-    layout: DataLayout,
+    sources: Sources,
     vcf: Path,
     out_prefix: Path,
     threads: int,
@@ -497,12 +517,13 @@ def annovar_command(
     ``-thread``/``--maxgenethread`` are kept from the Nextflow version and are
     not independently verified against the ANNOVAR documentation.
     """
+    protocol, operation = annovar_protocol(sources.humandb)
     return [
-        tools.perl, f"{tools.annovar_dir}/table_annovar.pl", str(vcf),
-        str(layout.annovar_humandb),
+        tools.perl, f"{sources.annovar}/table_annovar.pl", str(vcf),
+        str(sources.humandb),
         "-buildver", "hg38", "-out", str(out_prefix),
-        "-protocol", ANNOVAR_PROTOCOLS,
-        "-operation", ANNOVAR_OPERATIONS,
+        "-protocol", protocol,
+        "-operation", operation,
         "-vcfinput", "-otherinfo",
         "-thread", str(threads), "--maxgenethread", str(threads),
         "-mingenelinecount", "1",
@@ -510,22 +531,22 @@ def annovar_command(
 
 
 def intervar_command(
-    layout: DataLayout,
+    sources: Sources,
     avinput: Path,
     out_prefix: Path,
     tools: ToolPaths = ToolPaths(),
 ) -> list[str]:
     """Return the InterVar command (``--skip_annovar``)."""
-    d = tools.annovar_dir
+    d = sources.annovar
     return [
-        tools.python, tools.intervar,
+        tools.python, f"{sources.intervar}/Intervar.py",
         f"--input={avinput}", "--input_type=AVinput",
         f"--output={out_prefix}", "--buildver=hg38",
-        f"--database_intervar={layout.intervardb}",
+        f"--database_intervar={sources.intervar_db}",
         f"--table_annovar={d}/table_annovar.pl",
         f"--convert2annovar={d}/convert2annovar.pl",
         f"--annotate_variation={d}/annotate_variation.pl",
-        f"--database_locat={layout.annovar_humandb}",
+        f"--database_locat={sources.humandb}",
         "--skip_annovar",
     ]  # fmt: skip
 
@@ -660,28 +681,20 @@ def vep_transcripts(rows: Sequence[Mapping]) -> list[dict]:
                 "protein_position": _dash(row.get("Protein_position")),
                 "amino_acids": _dash(row.get("Amino_acids")),
                 "codons": _dash(row.get("Codons")),
-                "plugins": {
-                    k: v
-                    for k, v in extra.items()
-                    if k.startswith(VEP_PLUGIN_PREFIXES) and v not in ("", "-")
-                },
             }
         )
     return out
 
 
-def vep_variant_fields(rows: Sequence[Mapping]) -> dict[str, str]:
-    """Return allele-level VEP fields (first non-empty value over rows)."""
-    out: dict[str, str] = {}
+def vep_max_af(rows: Sequence[Mapping]) -> float | None:
+    """Return the first numeric VEP ``MAX_AF`` over an allele's rows."""
     for row in rows:
-        existing = _dash(row.get("Existing_variation"))
-        if existing and not out.get("Existing_variation"):
-            out["Existing_variation"] = existing
-        for key, value in row.get("_extra", {}).items():
-            wanted = key in VEP_VARIANT_KEYS or key.endswith("_AF")
-            if wanted and value and key not in out:
-                out[key] = value
-    return out
+        value = row.get("_extra", {}).get("MAX_AF", "")
+        try:
+            return float(value)
+        except ValueError:
+            continue
+    return None
 
 
 def _unversioned(accession: str) -> str:
@@ -829,6 +842,25 @@ def _annovar_genes(annovar: Mapping[str, str]) -> list[str]:
     return list(dict.fromkeys(symbols))
 
 
+def _vep_symbols(transcripts: Sequence[Mapping]) -> list[str]:
+    """Return distinct VEP gene symbols of transcript rows, in order."""
+    symbols = (
+        t["symbol"]
+        for t in transcripts
+        if t["feature_type"] == "Transcript" and t["symbol"]
+    )
+    return list(dict.fromkeys(symbols))
+
+
+def _aachange_refgene(annovar: Mapping[str, str]) -> str:
+    """Return ANNOVAR's refGene amino-acid change text, or ``""``."""
+    lower = {k.lower(): v for k, v in annovar.items()}
+    for key in ("aachange.refgenewithver", "aachange.refgene"):
+        if lower.get(key, ".") not in ("", "."):
+            return lower[key]
+    return ""
+
+
 def build_record(
     allele: Allele,
     vep_rows: Sequence[Mapping],
@@ -841,24 +873,26 @@ def build_record(
     Args:
         allele: The allele.
         vep_rows: VEP rows of this allele (from :func:`read_vep_tab`).
-        annovar: ANNOVAR columns, or None (symbolic or dropped allele).
+        annovar: ANNOVAR columns, or None (no ANNOVAR, symbolic or dropped
+            allele).
         intervar: Raw InterVar text, or ``""``.
         tables: Open lookup tables.
     """
     transcripts = vep_transcripts(vep_rows)
-    gene_tables: GeneTables = tables.genes
-    chosen, source = choose_transcript(
-        transcripts, gene_tables.all_default_accessions
-    )
+    chosen, source = choose_transcript(transcripts, tables.default_accessions)
     chosen = chosen or {}
-    plugins = chosen.get("plugins", {})
-    symbols = _annovar_genes(annovar or {})
-    if not symbols and chosen.get("symbol"):
-        symbols = [chosen["symbol"]]
-    lookups = tables.variant_fields(
-        allele.chrom, allele.pos, allele.ref, allele.alt
-    )
-    gene_info = gene_tables.gene_info(symbols)
+    annovar = dict(annovar or {})
+    lower = {k.lower(): v for k, v in annovar.items()}
+    if allele.symbolic:
+        terms = {
+            term
+            for t in transcripts
+            for term in t["consequence"].split(",")
+            if term
+        }
+        consequence = ";".join(sorted(terms))
+    else:
+        consequence = chosen.get("consequence", "").replace(",", ";")
     record = {
         "allele_key": allele.key,
         "chrom": allele.chrom,
@@ -866,26 +900,23 @@ def build_record(
         "ref": allele.ref,
         "alt": allele.alt,
         "symbolic": allele.symbolic,
-        "annovar": dict(annovar or {}),
-        "intervar": intervar,
-        "intervar_class": intervar_class(intervar),
-        "vep_variant": vep_variant_fields(vep_rows),
-        "vep_transcripts": transcripts,
-        **lookups,
-        "genes": symbols,
-        **gene_info,
+        "vep_symbols": _vep_symbols(transcripts),
         "transcript_source": source,
-        "consequence": chosen.get("consequence", ""),
+        "consequence": consequence,
         "gene": chosen.get("symbol", ""),
         "transcript": chosen.get("feature", ""),
-        "exon": chosen.get("exon", ""),
         "hgvsc": chosen.get("hgvsc", ""),
         "hgvsp": chosen.get("hgvsp", ""),
-        "am_class": plugins.get("am_class", ""),
-        "am_pathogenicity": plugins.get("am_pathogenicity", ""),
-        "maxentscan": {
-            k: v for k, v in plugins.items() if k.startswith("MaxEntScan")
-        },
+        "max_af": vep_max_af(vep_rows),
+        "revel": lower.get("revel_score", ""),
+        "cadd_phred": lower.get("cadd_phred", ""),
+        "annovar_genes": _annovar_genes(annovar),
+        "aachange_refgene": _aachange_refgene(annovar),
+        "intervar": intervar,
+        "intervar_class": intervar_class(intervar),
+        **tables.variant_fields(
+            allele.chrom, allele.pos, allele.ref, allele.alt
+        ),
     }
     return {name: record[name] for name in RECORD_FIELDS}
 
@@ -899,7 +930,7 @@ def _run_env(directory: Path) -> dict[str, str]:
 
 
 def _vep_branch(
-    layout: DataLayout,
+    sources: Sources,
     reference: Path,
     sites: SitesVcfs,
     ann_dir: Path,
@@ -914,13 +945,19 @@ def _vep_branch(
     ):
         if vcf is not None:
             cmd = vep_command(
-                layout, reference, vcf, ann_dir / name, threads, symbolic, tools
+                sources.vep_cache,
+                reference,
+                vcf,
+                ann_dir / name,
+                threads,
+                symbolic,
+                tools,
             )
             proc.run(cmd, cwd=ann_dir, env=env)
 
 
 def _annovar_branch(
-    layout: DataLayout,
+    sources: Sources,
     sites: SitesVcfs,
     ann_dir: Path,
     tools: ToolPaths,
@@ -931,12 +968,12 @@ def _annovar_branch(
     env = _run_env(ann_dir)
     prefix = ann_dir / "small"
     proc.run(
-        annovar_command(layout, sites.small, prefix, ANNOVAR_THREADS, tools),
+        annovar_command(sources, sites.small, prefix, ANNOVAR_THREADS, tools),
         cwd=ann_dir,
         env=env,
     )
     proc.run(
-        intervar_command(layout, ann_dir / "small.avinput", prefix, tools),
+        intervar_command(sources, ann_dir / "small.avinput", prefix, tools),
         cwd=ann_dir,
         env=env,
     )
@@ -945,31 +982,37 @@ def _annovar_branch(
 
 
 def run_annotators(
-    layout: DataLayout,
+    sources: Sources,
     reference: Path,
     sites: SitesVcfs,
     ann_dir: Path,
     threads: int,
     tools: ToolPaths = ToolPaths(),
 ) -> None:
-    """Run VEP and ANNOVAR->InterVar concurrently in two threads.
+    """Run VEP and ANNOVAR->InterVar (each only if given) in two threads.
 
     Raises:
         ToolError: If any command fails.
     """
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [
-            pool.submit(
-                _vep_branch, layout, reference, sites, ann_dir, threads, tools
-            ),
-            pool.submit(_annovar_branch, layout, sites, ann_dir, tools),
-        ]
+        futures = []
+        if sources.vep_cache is not None:
+            futures.append(
+                pool.submit(
+                    _vep_branch, sources, reference, sites, ann_dir, threads,
+                    tools,
+                )
+            )  # fmt: skip
+        if sources.acmg:
+            futures.append(
+                pool.submit(_annovar_branch, sources, sites, ann_dir, tools)
+            )
         for future in futures:
             future.result()
 
 
 def annotate_new_alleles(
-    layout: DataLayout,
+    sources: Sources,
     reference: Path,
     merged_vcf: Path,
     keys: set[str],
@@ -979,7 +1022,7 @@ def annotate_new_alleles(
 ) -> list[dict]:
     """Annotate the alleles in ``keys`` and return their records."""
     sites = sites_only_vcf(merged_vcf, ann_dir, only=keys)
-    run_annotators(layout, reference, sites, ann_dir, threads, tools)
+    run_annotators(sources, reference, sites, ann_dir, threads, tools)
     vep_rows: list[dict] = []
     for name in ("small.vep.txt", "symbolic.vep.txt"):
         if (ann_dir / name).exists():
@@ -987,11 +1030,11 @@ def annotate_new_alleles(
     grouped = group_vep_rows(vep_rows, sites.alleles)
     annovar: dict[str, dict[str, str]] = {}
     intervar: dict[tuple[str, ...], str] = {}
-    if sites.small is not None:
+    if sites.small is not None and sources.acmg:
         annovar = read_multianno(ann_dir / "small.hg38_multianno.txt")
         intervar = read_intervar(ann_dir / "small.hg38_multianno.txt.intervar")
     records = []
-    with LookupTables(layout) as tables:
+    with LookupTables(sources) as tables:
         for allele in sites.alleles:
             cols = annovar.get(allele.key)
             text = intervar.get(_annovar_id(cols), "") if cols else ""
@@ -1003,10 +1046,19 @@ def annotate_new_alleles(
     return records
 
 
+def _reference_identity(reference: Path) -> str:
+    """Return path, size and modification time of the reference FASTA."""
+    try:
+        stat = reference.stat()
+    except OSError:
+        return str(reference)
+    return f"{reference.resolve()}\t{stat.st_size}\t{int(stat.st_mtime)}"
+
+
 def annotate_alleles(
     merged_vcf: Path,
     reference: Path,
-    data_layout: DataLayout,
+    sources: Sources,
     work_dir: Path,
     cache_path: Path,
     threads: int,
@@ -1016,8 +1068,8 @@ def annotate_alleles(
 
     Args:
         merged_vcf: ``W/merged.vcf.gz``.
-        reference: Reference FASTA (matches the data directory build).
-        data_layout: Data directory layout; its manifest keys the cache.
+        reference: Reference FASTA.
+        sources: Annotation sources; their fingerprint keys the cache.
         work_dir: Run work directory ``W``; files go to ``W/annotation``.
         cache_path: SQLite cache file (may be shared across runs).
         threads: VEP ``--fork`` (ANNOVAR uses ``ANNOVAR_THREADS``).
@@ -1030,7 +1082,11 @@ def annotate_alleles(
     ann_dir.mkdir(parents=True, exist_ok=True)
     _, alleles = read_alleles(merged_vcf)
     order = [a.key for a in alleles]
-    cache = RecordCache(cache_path, manifest_checksum(data_layout))
+    # The reference sets VEP's HGVS, so it is part of the key.
+    key = hashlib.sha256(
+        f"{sources.fingerprint()}\t{_reference_identity(reference)}".encode()
+    ).hexdigest()
+    cache = RecordCache(cache_path, key)
     try:
         records = cache.get_many(order)
         missing = {k for k in order if k not in records}
@@ -1042,7 +1098,7 @@ def annotate_alleles(
         )
         if missing:
             fresh = annotate_new_alleles(
-                data_layout,
+                sources,
                 reference,
                 merged_vcf,
                 missing,
@@ -1073,23 +1129,14 @@ def read_records(path: Path) -> Iterator[dict]:
 def is_pathogenic(record: Mapping) -> bool:
     """Return True if ClinVar, InterVar or HGMD says P/LP (HGMD: DM, DM?).
 
-    A ClinVar "Conflicting classifications" entry is not Pathogenic.
-    Exact match of the classification: ANNOVAR ``ClinVar_SIG`` against
-    {Pathogenic, Likely_pathogenic, Pathogenic/Likely_pathogenic}, the
-    ClinVar table value (spaces read as underscores) against the same set,
-    and the InterVar class against {Pathogenic, Likely pathogenic}.
+    A ClinVar "Conflicting classifications" entry is not Pathogenic. Exact
+    match of the classification: the ClinVar value (spaces read as
+    underscores) against {Pathogenic, Likely_pathogenic,
+    Pathogenic/Likely_pathogenic}, and the InterVar class against
+    {Pathogenic, Likely pathogenic}.
     """
-    clinvar = record.get("clinvar", "")
-    values = [clinvar.replace(" ", "_")]
-    values += [
-        v
-        for k, v in record.get("annovar", {}).items()
-        if k.lower() == "clinvar_sig"
-    ]
-    # A ClinVar conflict is a note, even if ANNOVAR reports one class.
-    if not clinvar.startswith("Conflicting") and any(
-        v in PLP_CLINVAR for v in values
-    ):
+    clinvar = record.get("clinvar", "").replace(" ", "_")
+    if clinvar in PLP_CLINVAR:
         return True
     if record.get("hgmd_class", "") in HGMD_P | HGMD_LP:
         return True

@@ -18,6 +18,7 @@ import bisect
 import collections
 import csv
 import functools
+import gzip
 import json
 import math
 import os
@@ -51,6 +52,7 @@ from paralog2viewer.figstyle import (  # noqa: E402
     base_rc,
     tint,
 )
+from paralog2viewer.lookups import load_default_transcripts  # noqa: E402
 
 RESOURCES = Path(__file__).parent / "resources"
 READ_COLOR = "#7F7F7F"
@@ -676,22 +678,18 @@ class Transcript:
         return sum(e - s for s, e in self.exons)
 
 
-def read_default_transcripts(path: Path | str) -> dict[str, str]:
-    """Read DefaultTranscript.tsv (Name, Chr, DefaultTranscript).
+def read_default_transcripts(path: Path | str) -> dict[str, set[str]]:
+    """Read the preferred-transcript table (any layout; see lookups).
 
     Returns:
-        Gene symbol -> accession without the version suffix.
+        Gene symbol -> accessions without the version suffix.
     """
-    out = {}
-    with open(path, newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle, delimiter="\t"):
-            out[row["Name"]] = row["DefaultTranscript"].split(".")[0]
-    return out
+    return load_default_transcripts(Path(path))
 
 
 def read_gene_models(
     refgene: Path | str,
-    default_transcripts: Mapping[str, str] | None,
+    default_transcripts: Mapping[str, set[str]] | None,
     chrom: str,
     start0: int,
     end0: int,
@@ -701,8 +699,10 @@ def read_gene_models(
     """Pick one transcript per gene that overlaps a window.
 
     Args:
-        refgene: UCSC refGene table (``hg38_refGene.txt``).
-        default_transcripts: Gene symbol -> preferred accession; a gene
+        refgene: UCSC genePred table with the leading ``bin`` column, plain
+            or gzip: ``refGene.txt.gz`` or ``ncbiRefSeq.txt.gz`` from the
+            UCSC hg38 database downloads, or ANNOVAR ``hg38_refGene.txt``.
+        default_transcripts: Gene symbol -> preferred accessions; a gene
             without one uses its transcript with the most exon bases.
         chrom: Contig of the window.
         start0: 0-based window start.
@@ -716,7 +716,8 @@ def read_gene_models(
     """
     want = bare_chrom(chrom)
     by_gene: dict[str, list[Transcript]] = collections.defaultdict(list)
-    with open(refgene, encoding="utf-8") as handle:
+    opener = gzip.open if str(refgene).endswith(".gz") else open
+    with opener(refgene, "rt", encoding="utf-8") as handle:
         for line in handle:
             f = line.rstrip("\n").split("\t")
             if len(f) < 13 or bare_chrom(f[2]) != want:
@@ -740,8 +741,8 @@ def read_gene_models(
             )
     chosen = []
     for symbol, items in by_gene.items():
-        wanted = (default_transcripts or {}).get(symbol)
-        best = [t for t in items if t.accession.split(".")[0] == wanted]
+        wanted = (default_transcripts or {}).get(symbol, set())
+        best = [t for t in items if t.accession.split(".")[0] in wanted]
         chosen.append(best[0] if best else max(items, key=lambda t: t.exon_bp))
     favored = {s.upper() for s in prefer}
     window = max(end0 - start0, 1)

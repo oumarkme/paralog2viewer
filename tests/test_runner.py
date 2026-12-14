@@ -17,15 +17,15 @@ from paralog2viewer import (
     config,
     dataprep,
     merge,
-    mviewer_table,
     plot,
     rccx,
     realign,
+    report_rows,
     runner,
     scheduler,
     split,
-    vcf_out,
 )
+from paralog2viewer.sources import Sources
 
 HAPS = {"H1": "geneA", "H2": "geneA", "H3": "geneB"}
 
@@ -62,6 +62,10 @@ class Env:
         self.data = root / "data"
         self.data.mkdir()
         self.pseudo = _touch(root / "pseudo.tsv")
+        self.model = root / "clair3_model"
+        for name in call.CLAIR3_MODEL_FILES:
+            _touch(self.model / name, name)
+        self.sites = _touch(root / "rccx_sites.tsv")
         self.out = root / "out"
         self.tmp = root / "scratch"
         self.tmp.mkdir()
@@ -92,6 +96,7 @@ class Env:
             "threads": 4,
             "memory_gb": 800.0,
             "pseudogene_tsv": self.pseudo,
+            "sources": Sources(clair3_model=self.model, rccx_sites=self.sites),
         }
         values.update(kwargs)
         return config.RunSettings(**values)
@@ -100,21 +105,19 @@ class Env:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    model = tmp_path / "clair3_model"
-    for name in call.CLAIR3_MODEL_FILES:
-        _touch(model / name, name)
-    monkeypatch.setattr(call, "CLAIR3_MODEL", str(model))
     return Env(tmp_path)
 
 
-def test_missing_clair3_model_stops_run(env, monkeypatch):
-    monkeypatch.setattr(call, "CLAIR3_MODEL", str(env.root / "no_model"))
+def test_missing_clair3_model_stops_run(env):
+    gone = Sources(clair3_model=env.root / "no_model")
     with pytest.raises(runner.PipelineError, match="Clair3 model file"):
-        runner.check_inputs(env.settings())
+        runner.check_inputs(env.settings(sources=gone))
+    with pytest.raises(runner.PipelineError, match="--clair3-model"):
+        runner.check_inputs(env.settings(sources=Sources()))
 
 
 def test_unknown_clair3_model_warns(env, caplog):
-    sums = call.model_checksums(call.CLAIR3_MODEL)
+    sums = call.model_checksums(str(env.model))
     assert set(sums) == set(call.CLAIR3_MODEL_FILES)
     assert "not the validated" in caplog.text
 
@@ -170,15 +173,6 @@ def install_fakes(monkeypatch, env: Env, *, fail_prepare: str | None = None):
         log("annotate", cache.name)
         return _touch(work / "annotation" / "records.jsonl.gz")
 
-    def fake_vcf(merged, records, out, mode="default"):
-        log("vcf", out.name, mode)
-        return _touch(out)
-
-    def fake_table(records, merged, sample, sex, out, header_path=None):
-        log("mviewer", out.name, sex)
-        _touch(out)
-        return 1
-
     def fake_plot(merged, hap_dirs, keys, pseudo, ref, out, **kwargs):
         log(
             "figures",
@@ -195,6 +189,11 @@ def install_fakes(monkeypatch, env: Env, *, fail_prepare: str | None = None):
         log("rccx_plot")
         return _touch(out_path)
 
+    def fake_sites(reference, genes, out_tsv, *, threads=1):
+        log("rccx_sites", out_tsv.name)
+        _touch(out_tsv)
+        return 1
+
     monkeypatch.setattr(dataprep, "verify_data", fake_verify)
     monkeypatch.setattr(split, "split_haplotypes", fake_split)
     monkeypatch.setattr(realign, "prepare_haplotype", fake_prepare)
@@ -202,10 +201,7 @@ def install_fakes(monkeypatch, env: Env, *, fail_prepare: str | None = None):
     monkeypatch.setattr(merge, "merge_haplotype_calls", fake_merge)
     monkeypatch.setattr(annotate, "annotate_alleles", fake_annotate)
     monkeypatch.setattr(annotate, "pathogenic_allele_keys", lambda path: set())
-    monkeypatch.setattr(vcf_out, "write_annotated_vcf", fake_vcf, raising=False)
-    monkeypatch.setattr(
-        mviewer_table, "write_mviewer_table", fake_table, raising=False
-    )
+    monkeypatch.setattr(rccx, "build_rccx_sites", fake_sites)
     monkeypatch.setattr(plot, "plot_regions", fake_plot)
     monkeypatch.setattr(rccx, "classify_rccx", fake_classify)
     monkeypatch.setattr(
@@ -240,19 +236,19 @@ def test_full_run_order_names_and_tmp_cleanup(env, monkeypatch):
     assert steps.index("merge") > last_call
     assert steps.index("verify_regions") > steps.index("merge")
     assert steps.index("annotate") > steps.index("verify_regions")
-    for after in ("vcf", "mviewer", "figures"):
-        assert steps.index(after) > steps.index("annotate")
+    assert steps.index("figures") > steps.index("annotate")
     assert steps.index("rccx_plot") > steps.index("rccx") > steps.index("merge")
+    # The data directory's RCCX sites are used, not rebuilt.
+    assert "rccx_sites" not in steps
     # One thread per haplotype call; the per-run cache sits in the data dir.
     assert all(line.endswith("1") for line in env.lines("call"))
     assert env.lines("annotate") == ["annotate annotation_cache.sqlite"]
     sample_dir = env.out / "S1"
-    assert (sample_dir / "S1.paralog.vcf.gz").exists()
-    assert (sample_dir / "S1.paralog.tsv.gz").exists()
+    # The fake inputs give no page, so the figures are kept as files.
     assert (sample_dir / "figures" / "geneA.jpeg").exists()
     assert (sample_dir / "figures" / "RCCX_module.jpeg").exists()
     assert not (sample_dir / "timings.tsv").exists()
-    assert "female" in env.lines("mviewer")[0]
+    assert not list(sample_dir.glob("*.gz"))
     # region_of maps each HP to its split region.
     assert json.loads(env.lines("figures")[0].split(" ", 2)[2]) == HAPS
     # Only the run's own scratch subdirectory was removed.
@@ -261,31 +257,17 @@ def test_full_run_order_names_and_tmp_cleanup(env, monkeypatch):
     assert not any(p.is_symlink() for p in env.root.rglob("*"))
 
 
-def test_format_vcf_only_still_annotates(env, monkeypatch):
+def test_without_data_directory_sites_are_built_once(env, monkeypatch):
     install_fakes(monkeypatch, env)
-    runner.run_pipeline(
-        env.settings(formats=("vcf",), figures=False, tmp=env.tmp)
-    )
+    bare = Sources(clair3_model=env.model)
+    result = runner.run_pipeline(env.settings(data=None, sources=bare))
+    assert result.ok
     steps = env.steps()
-    assert "annotate" in steps and "vcf" in steps
-    assert "mviewer" not in steps and "figures" not in steps
-    assert "rccx" not in steps
-    assert not (env.out / "S1" / "S1.paralog.tsv.gz").exists()
-
-
-def test_format_mviewer_only_and_vcf_mode(env, monkeypatch):
-    install_fakes(monkeypatch, env)
-    runner.run_pipeline(
-        env.settings(formats=("mviewer",), figures=False, vcf_annotation="full")
-    )
-    assert "vcf" not in env.steps()
-    install_fakes(monkeypatch, env)
-    runner.run_pipeline(
-        env.settings(
-            formats=("vcf",), figures=False, vcf_annotation="full", resume=False
-        )
-    )
-    assert env.lines("vcf")[0].endswith("full")
+    assert "verify_regions" not in steps
+    assert env.lines("rccx_sites") == ["rccx_sites rccx_sites.tsv.part"]
+    assert steps.index("rccx") > steps.index("rccx_sites")
+    assert steps.index("figures") > steps.index("rccx_sites")
+    assert (Path("work/S1") / runner.CACHE_NAME).parent.is_dir()
 
 
 def test_haplotype_failure_continues_and_exits_nonzero(
@@ -299,7 +281,7 @@ def test_haplotype_failure_continues_and_exits_nonzero(
     assert result.work_dir.exists()
     assert env.lines("merge") == ["merge 2"]
     assert env.lines("figures")[0].split(" ")[1] == "H1,H3"
-    assert (env.out / "S1" / "S1.paralog.vcf.gz").exists()
+    assert (env.out / "S1" / "figures" / "geneA.jpeg").exists()
     rows = (result.work_dir / "timings.tsv").read_text()
     assert "prepare:H2\tH2\tfailed" in rows and "call:H2\tH2\tcancelled" in rows
     code = cli.main(
@@ -315,6 +297,8 @@ def test_haplotype_failure_continues_and_exits_nonzero(
             str(env.out),
             "--pseudogene-tsv",
             str(env.pseudo),
+            "--clair3-model",
+            str(env.model),
             "--threads",
             "4",
             "--no-resume",
@@ -359,9 +343,9 @@ def test_dry_run_prints_plan_and_creates_nothing(env, monkeypatch, capsys):
         "[2-4]",
         "[5]",
         "[6]",
-        "S1.paralog.vcf.gz",
-        "S1.paralog.tsv.gz",
-        "RCCX_module.jpeg",
+        "ClinVar: not assessed",
+        "plot_rccx_module",
+        "paralog2viewer_summary.html",
         "sex female",
     ):
         assert token in text
@@ -426,6 +410,8 @@ def test_calling_bed_outside_data_regions_stops_run(env, monkeypatch):
         ("dict", "dictionary does not match"),
         ("name", "unsafe sample name"),
         ("data", "data directory"),
+        ("source", "--clinvar: file not found"),
+        ("acmg", "needs both --annovar and --intervar"),
         ("suffix", "Paraphase .paraphase.bam"),
     ],
 )
@@ -451,6 +437,19 @@ def test_input_checks(env, monkeypatch, mutate, message):
         monkeypatch.setattr(
             dataprep, "verify_data", lambda *a, **k: ["manifest missing: x"]
         )
+    elif mutate == "source":
+        settings = env.settings(
+            sources=Sources(
+                clair3_model=env.model, clinvar=env.root / "no.vcf.gz"
+            )
+        )
+    elif mutate == "acmg":
+        annovar = env.root / "annovar"
+        _touch(annovar / "table_annovar.pl")
+        (annovar / "humandb").mkdir()
+        settings = env.settings(
+            sources=Sources(clair3_model=env.model, annovar=annovar)
+        )
     elif mutate == "suffix":
         plain = env.bam.with_name("S1.bam")
         plain.write_bytes(env.bam.read_bytes())
@@ -473,10 +472,9 @@ def test_data_problems_ignore_cache_file(monkeypatch):
 
 def test_sample_override_is_used_in_names(env, monkeypatch):
     install_fakes(monkeypatch, env)
-    runner.run_pipeline(
-        env.settings(sample="X_9", formats=("vcf",), figures=False)
-    )
-    assert (env.out / "X_9" / "X_9.paralog.vcf.gz").exists()
+    runner.run_pipeline(env.settings(sample="X_9", figures=False))
+    assert env.lines("split") == ["split X_9"]
+    assert (env.out / "X_9").is_dir()
 
 
 def test_work_dir_option_is_reused_and_kept(env, tmp_path, monkeypatch):
@@ -489,7 +487,6 @@ def test_work_dir_option_is_reused_and_kept(env, tmp_path, monkeypatch):
             sample="X_9",
             tmp=scratch,
             work_dir=work,
-            formats=("vcf",),
             figures=False,
         )
     )
@@ -527,6 +524,10 @@ def test_cache_falls_back_when_not_writable(tmp_path, monkeypatch, caplog):
     )
     custom = tmp_path / "mine.sqlite"
     assert runner.resolve_cache_path(custom, data, work) == custom
+    # Without a data directory the cache is per run.
+    assert runner.resolve_cache_path(None, None, work) == (
+        work / runner.CACHE_NAME
+    )
     monkeypatch.setattr("os.access", lambda *a, **k: False)
     with caplog.at_level("WARNING"):
         assert runner.resolve_cache_path(None, data, work) == (
@@ -570,6 +571,7 @@ def test_summary_is_written_and_a_summary_error_never_fails_the_run(
         return _touch(Path(out_path))
 
     monkeypatch.setattr(runner.summary, "write_summary", fake_summary)
+    monkeypatch.setattr(report_rows, "report_rows", lambda *a, **k: [])
     monkeypatch.setattr(plot, "read_alleles", lambda *a, **k: [])
     monkeypatch.setattr(plot, "read_known", lambda path: [])
     result = runner.run_pipeline(env.settings(tmp=env.tmp, resume=False))
@@ -581,18 +583,7 @@ def test_summary_is_written_and_a_summary_error_never_fails_the_run(
     assert seen["figures_dir"].name == "figures"
     assert env.out not in seen["figures_dir"].parents
     assert seen["sample"] == "S1" and seen["known_hits"] == []
-
-
-def test_summary_skipped_when_not_in_format(env, monkeypatch):
-    install_fakes(monkeypatch, env)
-    called = []
-    monkeypatch.setattr(
-        runner.summary, "write_summary", lambda *a, **k: called.append(1)
-    )
-    result = runner.run_pipeline(
-        env.settings(formats=("vcf", "mviewer"), tmp=env.tmp)
-    )
-    assert result.ok and not called
+    assert seen["rows"] == [] and seen["assessed"]["ClinVar"] is False
 
 
 def test_stale_page_is_removed_and_an_aborted_run_still_gets_a_page(
@@ -679,3 +670,23 @@ def test_record_without_details_or_region_is_not_stale(env):
     # The fixture has no data manifest; the JSON check must pass first.
     with pytest.raises(runner.PipelineError, match="data directory"):
         runner.check_inputs(env.settings())
+
+
+def test_failed_rccx_site_build_is_retried_on_resume(env, monkeypatch):
+    install_fakes(monkeypatch, env)
+
+    def broken(reference, genes, out_tsv, *, threads=1):
+        with open(env.log, "a", encoding="utf-8") as handle:
+            handle.write("rccx_sites failed\n")
+        raise RuntimeError("blastn missing")
+
+    monkeypatch.setattr(rccx, "build_rccx_sites", broken)
+    bare = Sources(clair3_model=env.model)
+    runner.run_pipeline(env.settings(data=None, sources=bare))
+    assert env.lines("rccx_sites") == ["rccx_sites failed"]
+    assert "rccx_plot" not in env.steps()
+    env.log.unlink()
+    install_fakes(monkeypatch, env)
+    runner.run_pipeline(env.settings(data=None, sources=bare))
+    assert env.lines("rccx_sites") == ["rccx_sites rccx_sites.tsv.part"]
+    assert "rccx_plot" in env.steps()

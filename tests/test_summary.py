@@ -4,26 +4,27 @@
 from __future__ import annotations
 
 import base64
-import csv
 import datetime
-import gzip
 import json
 import re
 from pathlib import Path
 
 from paralog2viewer import summary
+from paralog2viewer.report_rows import ROW_FIELDS
 
 JPEG = b"\xff\xd8\xff\xe0synthetic-jpeg-bytes\xff\xd9"
 WHEN = datetime.datetime(2026, 1, 2, 3, 4, tzinfo=datetime.UTC)
-COLUMNS = (
-    "Chr Start Ref Alt Gene AAChange Genotype ClinVar InterVar Consequence "
-    "Max_AF REVEL_score CADD_phred"
-).split()
+ALL_GIVEN = {
+    "VEP (consequence, gnomAD/1000G frequency)": True,
+    "ClinVar": True,
+    "HGMD": True,
+    "ACMG (InterVar)": True,
+    "Taiwan Biobank": True,
+}
 
 
 def _row(**kwargs: str) -> dict[str, str]:
-    row = dict.fromkeys(COLUMNS, "")
-    row["Max Allele Freq"] = row.pop("Max_AF")
+    row = dict.fromkeys(ROW_FIELDS, "")
     row.update(kwargs)
     return row
 
@@ -129,7 +130,12 @@ def _run_files(tmp_path: Path, *, with_figures: bool = True) -> dict:
             Chr="1", Start="200", Ref="A", Alt="G", Gene="G1", Genotype="A_hap2"
         ),
         _row(
-            Chr="1", Start="300", Ref="G", Alt="-", Gene="G2", Genotype="A_hap1"
+            Chr="1",
+            Start="299",
+            Ref="AG",
+            Alt="A",
+            Gene="G2",
+            Genotype="A_hap1",
         ),
         _row(
             Chr="1",
@@ -141,12 +147,6 @@ def _run_files(tmp_path: Path, *, with_figures: bool = True) -> dict:
             InterVar=_inter("Pathogenic"),
         ),
     ]
-    table = tmp_path / "S.paralog.tsv.gz"
-    with gzip.open(table, "wt", newline="") as handle:
-        handle.write("#sex=Male\n")
-        writer = csv.DictWriter(handle, rows[0], delimiter="\t")
-        writer.writeheader()
-        writer.writerows(rows)
     figures = tmp_path / "figures"
     if with_figures:
         figures.mkdir()
@@ -157,7 +157,8 @@ def _run_files(tmp_path: Path, *, with_figures: bool = True) -> dict:
         "version": "1.0.0",
         "work_dir": work,
         "failures": {},
-        "table_path": table,
+        "rows": rows,
+        "assessed": ALL_GIVEN,
         "paraphase_json": paraphase,
         "figures_dir": figures,
         "generated": WHEN,
@@ -202,7 +203,7 @@ def test_every_flagged_row_has_a_reason_and_known_hit_matches(
     tmp_path: Path,
 ) -> None:
     files = _run_files(tmp_path)
-    # Deletion in the table (ANNOVAR 300 G>-) equals VCF-style 299 AG>A.
+    # The known hit is the deletion row 299 AG>A.
     hit = ("G1", "chr1", 299, "AG", "A", "G1 del", "c.2del", "PMID:1")
     files["known_hits"] = [hit]
     files["hap_symbol"] = {"A_hap1": "G1", "A_hap2": "A"}
@@ -284,7 +285,7 @@ def test_rccx_section_and_missing_inputs(tmp_path: Path) -> None:
     assert 'id="frccx" alt="RCCX_module" loading="lazy" src="data:' in page
     # No table, no audit, no figures directory: still a page.
     (files["work_dir"] / "split_audit.json").unlink()
-    files.update(table_path=None, figures_dir=None, paraphase_json=None)
+    files.update(rows=(), figures_dir=None, paraphase_json=None)
     model = summary.build_model(**files)
     assert model["genes"] == [] and model["overall"] == "problem"
     assert "split_audit.json missing" in summary.render_html(model)
@@ -294,8 +295,8 @@ def test_flags_use_the_figure_p_lp_sets_and_both_clinvar_columns() -> None:
     from paralog2viewer import annotate
 
     assert annotate.PLP_CLINVAR == summary.PLP_CLINVAR
-    sig = _row(ClinVar_SIG="Likely_pathogenic")
-    assert summary.flag_reasons(sig) == ["ClinVar Likely_pathogenic"]
+    sig = _row(ClinVar="Likely pathogenic")
+    assert summary.flag_reasons(sig) == ["ClinVar Likely pathogenic"]
     assert not summary.flag_reasons(_row(ClinVar="Pathogenic, risk factor"))
     assert not summary.flag_reasons(_row(InterVar=_inter("Pathogenic?")))
 
@@ -333,7 +334,7 @@ def test_red_marks_problems_and_is_absent_from_an_ok_page(
     audit = json.loads((ok["work_dir"] / "split_audit.json").read_text())
     audit["genes"] = [g for g in audit["genes"] if g["gene"] in ("A", "D_x")]
     (ok["work_dir"] / "split_audit.json").write_text(json.dumps(audit))
-    ok["table_path"] = None
+    ok["rows"] = ()
     model = summary.build_model(**ok)
     assert model["overall"] == "ok"
     assert not red.findall(_body(summary.render_html(model)))
@@ -369,7 +370,6 @@ def test_any_source_saying_p_makes_p_and_p_beats_lp() -> None:
 def test_clinvar_conflict_is_a_note_not_p() -> None:
     row = _row(
         ClinVar="Conflicting classifications of pathogenicity[P(27)|LP(2)]",
-        ClinVar_SIG="Pathogenic/Likely_pathogenic",
     )
     assert summary.plp_tier(row) == "" and not summary.clinvar_plp(row)
     assert any("not P/LP" in r for r in summary.flag_reasons(row))
@@ -414,3 +414,19 @@ def test_cn_mismatch_counts_as_a_note(tmp_path: Path) -> None:
         cn = [n for n in gene["notes"] if n.startswith("CN ")]
         assert gene["tiers"].get(("note", "copy number"), 0) == len(cn)
     assert any(g["tiers"].get(("note", "copy number")) for g in model["genes"])
+
+
+def test_sources_not_given_read_not_assessed(tmp_path: Path) -> None:
+    files = _run_files(tmp_path)
+    page = summary.render_html(summary.build_model(**files))
+    assert "not assessed" not in page and "P/LP not assessed" not in page
+    assert "Sources used" in page
+    # Only VEP: every P/LP column reads "not assessed", and the top bar says
+    # that no P/LP source was given (an empty column is not a negative).
+    only_vep = dict.fromkeys(ALL_GIVEN, False)
+    only_vep["VEP (consequence, gnomAD/1000G frequency)"] = True
+    files["assessed"] = only_vep
+    page = summary.render_html(summary.build_model(**files))
+    assert "P/LP not assessed" in page
+    assert page.count('<td class="nw na">not assessed</td>') >= 3
+    assert "Not assessed: ClinVar, HGMD, ACMG (InterVar)" in page

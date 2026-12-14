@@ -4,16 +4,21 @@
 Steps:
 
 * [0] check inputs: BAM, index, JSON, reference, BAM dictionary against the
-  FASTA, sample sex, data manifest.
+  FASTA, sample sex, the given annotation sources, data manifest (with
+  ``--data``).
 * [1] ``split.split_haplotypes`` (global step).
 * [2-4] per haplotype, in the worker pool, longest source BAM first:
   ``realign.prepare_haplotype`` then ``call.call_haplotype``. A failing
   haplotype is recorded; the others continue.
-* [5] ``merge.merge_haplotype_calls``; the calling BEDs are checked against
-  the data regions.
-* [6] ``annotate.annotate_alleles`` with the SQLite cache.
-* [7] outputs: annotated VCF, MViewer table, read-pileup figures and, when
-  the Paraphase JSON has an ``rccx`` region, the RCCX module figure.
+* [5] ``merge.merge_haplotype_calls``; with ``--data`` the calling BEDs are
+  checked against the data regions.
+* [6] ``annotate.annotate_alleles`` with the given sources and the SQLite
+  cache.
+* [7] read-pileup figures and, when the Paraphase JSON has an ``rccx``
+  region, the RCCX module figure.
+* [8] the summary page ``paralog2viewer_summary.html`` (the only output; the
+  figures are embedded). Figures are published as ``figures/`` only if the
+  page cannot be written.
 
 Work directory: ``<tmp>/paralog2viewer.XXXXXX`` made by ``mkdtemp`` with
 ``--tmp`` (removed after a successful run, guarded), else ``./work/<sample>``.
@@ -43,14 +48,13 @@ from paralog2viewer import (
     config,
     dataprep,
     merge,
-    mviewer_table,
     plot,
     rccx,
     realign,
+    report_rows,
     scheduler,
     split,
     summary,
-    vcf_out,
 )
 from paralog2viewer.datalayout import DataLayout
 
@@ -61,6 +65,7 @@ WORK_PREFIX = "paralog2viewer."
 CACHE_NAME = "annotation_cache.sqlite"
 PSEUDOGENE_FILE = "known_gene_pseudogene_variants.tsv"
 RCCX_KEY = "rccx"
+TNXB_KEY = "TNXB"
 # One thread per haplotype task: Clair3 and Sawfish each use about one core
 # on these small BAMs, so the budget is spent on many haplotypes at once.
 HAP_THREADS = 1
@@ -94,6 +99,8 @@ class Inputs:
         rccx_haplotypes: True when the RCCX region lists haplotypes (a
             region without any, such as a failed Paraphase call, has
             only null fields).
+        has_tnxb: True when the TNXB region lists haplotypes (their
+            TNXA/TNXB labels need the RCCX discriminating sites).
     """
 
     sample: str
@@ -101,6 +108,7 @@ class Inputs:
     json_path: Path
     genes: tuple[str, ...]
     rccx_haplotypes: bool = False
+    has_tnxb: bool = False
 
     @property
     def has_rccx(self) -> bool:
@@ -247,12 +255,27 @@ def check_inputs(settings: config.RunSettings) -> Inputs:
                 else ""
             )
             raise PipelineError(f"{label} not found: {path}{hint}")
+    model = settings.sources.clair3_model
+    if model is None:
+        raise PipelineError(
+            "Clair3 model not found: pass --clair3-model DIR (see README)"
+        )
     for name in call.CLAIR3_MODEL_FILES:
-        if not (Path(call.CLAIR3_MODEL) / name).is_file():
-            raise PipelineError(
-                f"Clair3 model file not found: {call.CLAIR3_MODEL}/{name} "
-                "(download the model and bind-mount it there; see README)"
+        if not (model / name).is_file():
+            raise PipelineError(f"Clair3 model file not found: {model}/{name}")
+    source_problems = settings.sources.problems()
+    if settings.sources.acmg and settings.sources.humandb.is_dir():
+        # InterVar reads a missing ANNOVAR column as column 0 (the
+        # chromosome), which silently changes ACMG criteria such as PM2.
+        source_problems += [
+            f"ANNOVAR database {name} not in {settings.sources.humandb} "
+            "(InterVar needs every database it reads)"
+            for name in annotate.missing_annovar_databases(
+                settings.sources.humandb
             )
+        ]
+    if source_problems:
+        raise PipelineError("; ".join(source_problems))
     if settings.tmp is not None and not settings.tmp.is_dir():
         raise PipelineError(f"--tmp is not a directory: {settings.tmp}")
     if settings.figures and not pseudogene_path(settings).is_file():
@@ -281,19 +304,35 @@ def check_inputs(settings: config.RunSettings) -> Inputs:
         )
     sex = read_sex(data)
     check_bam_dictionary(bam, settings.reference)
-    problems = data_problems(settings.data, checksums=settings.verify_checksums)
-    if problems:
-        raise PipelineError("data directory: " + "; ".join(problems[:5]))
-    region = data.get(RCCX_KEY)
-    has_haps = isinstance(region, dict) and bool(
-        region.get("haplotype_details")
+    if settings.data is not None:
+        problems = data_problems(
+            settings.data, checksums=settings.verify_checksums
+        )
+        if problems:
+            raise PipelineError("data directory: " + "; ".join(problems[:5]))
+
+    def with_haps(key: str) -> bool:
+        region = data.get(key)
+        return isinstance(region, dict) and bool(
+            region.get("haplotype_details")
+        )
+
+    return Inputs(
+        sample,
+        sex,
+        json_path,
+        tuple(data),
+        with_haps(RCCX_KEY),
+        with_haps(TNXB_KEY),
     )
-    return Inputs(sample, sex, json_path, tuple(data), has_haps)
 
 
 def plan_lines(settings: config.RunSettings, info: Inputs) -> list[str]:
     """Returns the planned steps for ``--dry-run``."""
     sample = info.sample
+    cache = settings.cache or (
+        settings.data / CACHE_NAME if settings.data else "per run"
+    )
     out = settings.outdir / sample
     work = (
         settings.tmp / f"{WORK_PREFIX}XXXXXX"
@@ -310,28 +349,21 @@ def plan_lines(settings: config.RunSettings, info: Inputs) -> list[str]:
         "[1] split_haplotypes (global)",
         f"[2-4] per haplotype, longest first: prepare_haplotype "
         f"({HAP_THREADS} thread) -> call_haplotype (Clair3 + Sawfish)",
-        "[5] merge_haplotype_calls; calling BEDs checked against data regions",
-        "[6] annotate_alleles (cache "
-        f"{settings.cache or settings.data / CACHE_NAME})",
+        "[5] merge_haplotype_calls"
+        + (
+            "; calling BEDs checked against data regions"
+            if settings.data
+            else ""
+        ),
+        f"[6] annotate_alleles (cache {cache})",
     ]
-    if "vcf" in settings.formats:
-        lines.append(
-            f"[7] write_annotated_vcf ({settings.vcf_annotation}) -> "
-            f"{out / f'{sample}.paralog.vcf.gz'}"
-        )
-    if "mviewer" in settings.formats:
-        lines.append(
-            f"[7] write_mviewer_table -> {out / f'{sample}.paralog.tsv.gz'}"
-        )
+    for label, given in settings.sources.assessed().items():
+        lines.append(f"    {label}: {'yes' if given else 'not assessed'}")
     if settings.figures:
-        lines.append(f"[7] plot_regions -> {out / 'figures'}/")
+        lines.append("[7] plot_regions")
         if info.has_rccx:
-            lines.append(
-                f"[7] classify_rccx + plot_rccx_module -> "
-                f"{out / 'figures' / 'RCCX_module.jpeg'}"
-            )
-    if "summary" in settings.formats:
-        lines.append(f"[8] write_summary -> {out / summary.SUMMARY_NAME}")
+            lines.append("[7] classify_rccx + plot_rccx_module")
+    lines.append(f"[8] write_summary -> {out / summary.SUMMARY_NAME}")
     return lines
 
 
@@ -373,12 +405,17 @@ def remove_work_dir(work: Path, tmp: Path, created: Path) -> bool:
     return True
 
 
-def resolve_cache_path(cache: Path | None, data: Path, work: Path) -> Path:
+def resolve_cache_path(
+    cache: Path | None, data: Path | None, work: Path
+) -> Path:
     """Returns the annotation cache file; falls back to a per-run file.
 
-    The cross-run cache is disabled (with a warning) if its location is
-    not writable.
+    Without ``--cache`` the cache lives in the data directory, or in the work
+    directory when there is none. The cross-run cache is disabled (with a
+    warning) if its location is not writable.
     """
+    if cache is None and data is None:
+        return work / CACHE_NAME
     path = cache or data / CACHE_NAME
     writable = os.access(path.parent, os.W_OK) and (
         not path.exists() or os.access(path, os.W_OK)
@@ -452,8 +489,10 @@ def _path_or_list(value: Any) -> Any:
     return [Path(v) for v in value]
 
 
-def _data_padding(data: Path) -> int | None:
+def _data_padding(data: Path | None) -> int | None:
     """Padding (bp) the data directory annotates around each locus."""
+    if data is None:
+        return None
     try:
         return DataLayout(data).read_manifest().get("padding")
     except (OSError, ValueError):
@@ -472,6 +511,8 @@ def hap_tasks(
     reference = settings.reference
     threads = HAP_THREADS
     max_flank = _data_padding(settings.data)
+    model = settings.sources.clair3_model
+    model_sums = call.model_checksums(str(model))
     tasks: list[scheduler.Task] = []
     for job in jobs:
         prep_key, call_key = f"prepare:{job.hp}", f"call:{job.hp}"
@@ -502,7 +543,7 @@ def hap_tasks(
             scheduler.Task(
                 key=call_key,
                 fn=lambda deps, pk=prep_key: _call_one(
-                    deps[pk], reference, threads
+                    deps[pk], reference, threads, model
                 ),
                 deps=[prep_key],
                 threads=threads,
@@ -520,7 +561,7 @@ def hap_tasks(
                     ]
                 ),
                 outputs=_paths_of,
-                params={"model": call.model_checksums(call.CLAIR3_MODEL)},
+                params={"model": model_sums},
                 encode=_str_or_list,
                 decode=_path_or_list,
             )
@@ -532,6 +573,7 @@ def _call_one(
     prepared: realign.PreparedHaplotype | None,
     reference: Path,
     threads: int,
+    model: Path,
 ) -> Path | None:
     """Calls one prepared haplotype; None if it had no reads."""
     if prepared is None:
@@ -540,7 +582,7 @@ def _call_one(
         prepared.bam.parent,
         reference,
         threads=threads,
-        model_path=call.CLAIR3_MODEL,
+        model_path=str(model),
     )
 
 
@@ -558,6 +600,7 @@ def _output_task(
     group: str,
     threads: int = 1,
     params: Mapping[str, Any] | None = None,
+    outputs: Any = _paths_of,
 ) -> scheduler.Task:
     """Builds a non-fatal output task whose result is a path or list."""
     return scheduler.Task(
@@ -568,7 +611,7 @@ def _output_task(
         group=group,
         memory_gb=MEMORY_GB["output"],
         inputs=inputs,
-        outputs=_paths_of,
+        outputs=outputs,
         params=params or {},
         encode=_str_or_list,
         decode=_path_or_list,
@@ -621,29 +664,23 @@ def run_pipeline(settings: config.RunSettings) -> RunResult:
                 resume=settings.resume,
             )
             ctx: dict[str, Any] = {}
-            if "summary" in settings.formats:
-                # A page left by an earlier run must not pass for this one.
-                (out_dir / summary.SUMMARY_NAME).unlink(missing_ok=True)
-                (out_dir / f"{summary.SUMMARY_NAME}.part").unlink(
-                    missing_ok=True
-                )
+            # A page left by an earlier run must not pass for this one.
+            (out_dir / summary.SUMMARY_NAME).unlink(missing_ok=True)
+            (out_dir / f"{summary.SUMMARY_NAME}.part").unlink(missing_ok=True)
             try:
                 _execute(settings, info, work, out_dir, pool, result, ctx)
             except Exception as err:
                 result.failures.setdefault("run", str(err))
                 raise
             finally:
-                if "summary" in settings.formats:
-                    page = _write_summary(
-                        settings, info, work, out_dir, result, ctx
-                    )
-                    if page is not None:
-                        result.outputs.append(page)
-                    elif ctx.get("figures") is not None:
-                        # No page: keep the figures as files instead.
-                        _publish_figures(
-                            ctx["figures_stage"], ctx["figures_final"]
-                        )
+                page = _write_summary(
+                    settings, info, work, out_dir, result, ctx
+                )
+                if page is not None:
+                    result.outputs.append(page)
+                elif ctx.get("figures") is not None:
+                    # No page: keep the figures as files instead.
+                    _publish_figures(ctx["figures_stage"], ctx["figures_final"])
                 total_wall = time.monotonic() - started
                 # Kept in the work directory for profiling, not published.
                 scheduler.write_timings(
@@ -756,29 +793,13 @@ def _execute(
     figs_ok = settings.figures and not any(
         k in final.failures for k in ("figures", "rccx")
     )
-    # With the summary page the figures live in the page (each has a
-    # Download link): no ``figures/`` folder, and none left by an earlier
-    # run. The page reads them from the work directory.
-    in_page = "summary" in settings.formats
-    swapped = figs_ok and not in_page and _publish_figures(fig_dir, fig_final)
-    if in_page:
-        _remove_figures(fig_final)
-    ctx["figures"] = (
-        fig_final
-        if swapped
-        else fig_dir
-        if figs_ok and in_page and fig_dir.is_dir()
-        else None
-    )
+    # The figures live in the page (each has a Download link): no
+    # ``figures/`` folder, and none left by an earlier run. The page reads
+    # them from the work directory.
+    _remove_figures(fig_final)
+    ctx["figures"] = fig_dir if figs_ok and fig_dir.is_dir() else None
     ctx["figures_final"] = fig_final
     ctx["figures_stage"] = fig_dir
-    for key in ("vcf", "mviewer", "figures", "rccx"):
-        paths = _paths_of(final.results.get(key))
-        if key in ("figures", "rccx") and key in final.results:
-            if not swapped:
-                continue
-            paths = [fig_final / p.relative_to(fig_dir) for p in paths]
-        result.outputs += paths
 
 
 def _remove_figures(final: Path) -> None:
@@ -804,17 +825,47 @@ def rccx_symbols(info: Inputs) -> dict[str, str]:
         return {}
 
 
+def rccx_sites(
+    settings: config.RunSettings, work: Path, *, build: bool = True
+) -> Path | None:
+    """Returns the RCCX discriminating sites, built once per run if needed.
+
+    A data directory carries them; otherwise the ``rccx_sites`` task makes
+    them from the reference with BLAST (``W/rccx_sites.tsv``). With
+    ``build=False`` only an existing file is returned.
+    """
+    if settings.sources.rccx_sites is not None:
+        return settings.sources.rccx_sites
+    path = work / "rccx_sites.tsv"
+    if not path.is_file():
+        if not build:
+            return None
+        part = path.with_name(path.name + ".part")
+        try:
+            rccx.build_rccx_sites(
+                settings.reference,
+                rccx.default_genes_tsv(),
+                part,
+                threads=min(4, settings.threads),
+            )
+        except (OSError, ValueError, RuntimeError) as err:
+            LOGGER.warning("RCCX sites not built: %s", err)
+            return None
+        part.replace(path)
+    return path
+
+
 def tnx_symbols(
-    info: Inputs, layout: DataLayout, merged: Path | None, hap_bam_dir: Path
+    info: Inputs, sites: Path | None, merged: Path | None, hap_bam_dir: Path
 ) -> dict[str, str]:
     """Returns HP -> TNXA or TNXB for the TNXB region (empty if unknown)."""
-    if merged is None or not layout.rccx_sites.is_file():
+    if merged is None or sites is None or not sites.is_file():
         return {}
     try:
         return rccx.classify_tnx_haplotypes(
             info.json_path,
             merged,
-            layout.rccx_sites,
+            sites,
             hap_bam_dir=hap_bam_dir,
         )
     except (KeyError, ValueError, OSError) as err:
@@ -846,14 +897,16 @@ def _write_summary(
         results = ctx.get("results") or {}
         fig_dir = ctx.get("figures")
         merged, annotated = results.get("merge"), results.get("annotate")
-        table = out_dir / f"{info.sample}.paralog.tsv.gz"
-        if "mviewer" not in settings.formats or "mviewer" not in results:
-            table = None
-            if merged is not None and annotated is not None:
-                table = work / "summary_table.tsv.gz"
-                mviewer_table.write_mviewer_table(
-                    annotated, merged, info.sample, info.sex, table
-                )
+        src = settings.sources
+        rows = (
+            report_rows.report_rows(
+                annotated,
+                merged,
+                af_assessed=bool(src.vep_cache or src.taiwan_biobank),
+            )
+            if merged is not None and annotated is not None
+            else []
+        )
         region_of = {j.hp: j.region for j in jobs}
         roles = plot.load_roles()
         hap_symbol = {}
@@ -867,7 +920,10 @@ def _write_summary(
         known = pseudogene_path(settings)
         if merged is not None and known.is_file():
             symbols = rccx_symbols(info) | tnx_symbols(
-                info, DataLayout(settings.data), merged, work / "hap"
+                info,
+                rccx_sites(settings, work, build=False),
+                merged,
+                work / "hap",
             )
             hap_symbol.update(symbols)
             hap_role.update(_rccx_roles(symbols))
@@ -884,7 +940,8 @@ def _write_summary(
             version=__version__,
             work_dir=work,
             failures=result.failures,
-            table_path=table,
+            rows=rows,
+            assessed=settings.sources.assessed(),
             paraphase_json=info.json_path,
             known_hits=hits,
             hap_symbol=hap_symbol,
@@ -905,10 +962,9 @@ def _output_tasks(
     good: Sequence[split.HaplotypeJob],
     fig_dir: Path,
 ) -> list[scheduler.Task]:
-    """Builds steps [5] to [7]: merge, region check, annotation, outputs."""
-    sample = info.sample
+    """Builds steps [5] to [7]: merge, region check, annotation, figures."""
     reference = settings.reference
-    layout = DataLayout(settings.data)
+    sources = settings.sources
     budget = settings.threads
     hap_dirs = {j.hp: work / "hap" / j.hp for j in good}
     dir_list = list(hap_dirs.values())
@@ -930,91 +986,84 @@ def _output_tasks(
             encode=str,
             decode=Path,
         ),
-        scheduler.Task(
-            key="verify_regions",
-            fn=lambda deps: _verify_regions(settings.data, dir_list),
-            deps=["merge"],
-            inputs=[d / "region.bed" for d in dir_list]
-            + [layout.regions_bed, layout.manifest],
-        ),
+    ]
+    annotate_deps = ["merge"]
+    if settings.data is not None:
+        layout = DataLayout(settings.data)
+        tasks.append(
+            scheduler.Task(
+                key="verify_regions",
+                fn=lambda deps: _verify_regions(settings.data, dir_list),
+                deps=["merge"],
+                inputs=[d / "region.bed" for d in dir_list]
+                + [layout.regions_bed, layout.manifest],
+            )
+        )
+        annotate_deps.append("verify_regions")
+    tasks.append(
         scheduler.Task(
             key="annotate",
             fn=lambda deps: annotate.annotate_alleles(
                 deps["merge"],
                 reference,
-                layout,
+                sources,
                 work,
                 cache_path,
                 annotate.VEP_FORK,
             ),
-            deps=["merge", "verify_regions"],
+            deps=annotate_deps,
             threads=min(budget, annotate.VEP_FORK + annotate.ANNOVAR_THREADS),
             priority=1.0,
             memory_gb=MEMORY_GB["annotate"],
-            inputs=lambda deps: [deps["merge"], layout.manifest],
+            inputs=lambda deps: [deps["merge"], reference],
             outputs=lambda p: [p],
+            params={"sources": sources.fingerprint()},
             encode=str,
             decode=Path,
-        ),
-    ]
-    if "vcf" in settings.formats:
-        out = out_dir / f"{sample}.paralog.vcf.gz"
-        tasks.append(
-            _output_task(
-                "vcf",
-                lambda deps: vcf_out.write_annotated_vcf(
-                    deps["merge"],
-                    deps["annotate"],
-                    out,
-                    mode=settings.vcf_annotation,
-                ),
-                ["merge", "annotate"],
-                _merge_annotate_paths,
-                group="vcf",
-                params={"mode": settings.vcf_annotation},
-            )
         )
-    if "mviewer" in settings.formats:
-        table = out_dir / f"{sample}.paralog.tsv.gz"
-
-        def write_table(deps: Mapping[str, Any]) -> Path:
-            mviewer_table.write_mviewer_table(
-                deps["annotate"], deps["merge"], sample, info.sex, table
-            )
-            return table
-
-        tasks.append(
-            _output_task(
-                "mviewer",
-                write_table,
-                ["merge", "annotate"],
-                _merge_annotate_paths,
-                group="mviewer",
-                params={"sex": info.sex, "sample": sample},
-            )
-        )
+    )
     if settings.figures:
+        # Both figure tasks read the RCCX sites; one task builds them so
+        # the two workers never write the same file.
+        sites = []
+        if info.has_rccx or info.has_tnxb:
+            sites = ["rccx_sites"]
+            tasks.append(
+                _output_task(
+                    "rccx_sites",
+                    lambda deps: rccx_sites(settings, work),
+                    [],
+                    [reference],
+                    group="rccx_sites",
+                    threads=min(4, budget),
+                    # A failed build returns None; naming the missing file
+                    # keeps its done-marker from being honored on resume.
+                    outputs=lambda p: [p or work / "rccx_sites.tsv"],
+                )
+            )
         tasks.append(
-            _figures_task(settings, info, layout, fig_dir, jobs, hap_dirs)
+            _figures_task(settings, info, work, fig_dir, jobs, hap_dirs, sites)
         )
         if info.has_rccx:
-            tasks.append(_rccx_task(info, layout, work, fig_dir))
+            tasks.append(_rccx_task(info, work, fig_dir))
     return tasks
 
 
 def _figures_task(
     settings: config.RunSettings,
     info: Inputs,
-    layout: DataLayout,
+    work: Path,
     fig_dir: Path,
     jobs: Sequence[split.HaplotypeJob],
     hap_dirs: Mapping[str, Path],
+    sites: Sequence[str] = (),
 ) -> scheduler.Task:
     """Builds the read-pileup figure task."""
     region_of = {j.hp: j.region for j in jobs}
     threads = max(1, min(settings.threads, len(set(region_of.values()))))
     pseudo = pseudogene_path(settings)
-    gene_models = layout.annovar_humandb / "hg38_refGene.txt"
+    gene_models = settings.sources.gene_models
+    defaults = settings.sources.default_transcripts
     work_hap = next(iter(hap_dirs.values())).parent if hap_dirs else fig_dir
 
     def draw(deps: Mapping[str, Any]) -> list[Path]:
@@ -1029,19 +1078,22 @@ def _figures_task(
             workers=threads,
             region_of=region_of,
             gene_models=gene_models,
-            default_transcripts=layout.default_transcript,
+            default_transcripts=defaults,
             hap_info=info.json_path,
             hap_symbols=rccx_symbols(info)
-            | tnx_symbols(info, layout, deps["merge"], work_hap),
+            | tnx_symbols(
+                info, deps.get("rccx_sites"), deps["merge"], work_hap
+            ),
         )
 
     return _output_task(
         "figures",
         draw,
-        ["merge", "annotate"],
+        ["merge", "annotate", *sites],
         lambda deps: (
             _merge_annotate_paths(deps)
-            + [pseudo, gene_models, layout.default_transcript, info.json_path]
+            + [p for p in (pseudo, gene_models, defaults) if p is not None]
+            + [info.json_path]
             + [d / "reads.bam" for d in hap_dirs.values()]
         ),
         group="figures",
@@ -1049,17 +1101,19 @@ def _figures_task(
     )
 
 
-def _rccx_task(
-    info: Inputs, layout: DataLayout, work: Path, fig_dir: Path
-) -> scheduler.Task:
+def _rccx_task(info: Inputs, work: Path, fig_dir: Path) -> scheduler.Task:
     """Builds the RCCX module figure task."""
 
     def draw_rccx(deps: Mapping[str, Any]) -> Path | None:
         (fig_dir / "RCCX_module.jpeg").unlink(missing_ok=True)
+        sites = deps.get("rccx_sites")
+        if sites is None:
+            LOGGER.warning("RCCX: no discriminating sites; no figure")
+            return None
         rows = rccx.classify_rccx(
             info.json_path,
             deps["merge"],
-            layout.rccx_sites,
+            sites,
             hap_bam_dir=work / "hap",
         )
         if not rows:
@@ -1071,8 +1125,12 @@ def _rccx_task(
     return _output_task(
         "rccx",
         draw_rccx,
-        ["merge"],
-        lambda deps: [deps["merge"], info.json_path, layout.rccx_sites],
+        ["merge", "rccx_sites"],
+        lambda deps: [
+            deps["merge"],
+            info.json_path,
+            *_paths_of(deps["rccx_sites"]),
+        ],
         group="rccx",
     )
 

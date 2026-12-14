@@ -7,22 +7,6 @@ import pytest
 from paralog2viewer import config
 
 
-def test_parse_formats_both_and_single():
-    assert config.parse_formats("vcf,mviewer") == ("vcf", "mviewer")
-    assert config.parse_formats("MViewer") == ("mviewer",)
-    assert config.parse_formats("vcf,Summary") == ("vcf", "summary")
-
-
-def test_parse_formats_dedup_keeps_order():
-    assert config.parse_formats("vcf, vcf") == ("vcf",)
-
-
-@pytest.mark.parametrize("text", ["", " , ", "vcf,bam"])
-def test_parse_formats_invalid(text):
-    with pytest.raises(ValueError):
-        config.parse_formats(text)
-
-
 def test_data_env_fallback_and_cli_wins():
     env = {config.DATA_ENV_VAR: "/env"}
     assert str(config.resolve_data_dir(None, env)) == "/env"
@@ -75,7 +59,6 @@ def test_default_memory_takes_smaller_of_cgroup_and_available(tmp_path):
     [
         {"threads": 0},
         {"memory_gb": 0},
-        {"vcf_annotation": "all"},
     ],
 )
 def test_settings_validation(kwargs):

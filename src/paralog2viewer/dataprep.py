@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Build and verify the locus-limited annotation data directory.
 
-``build_data`` copies or subsets every annotation source to the padded
-Paraphase loci and writes ``manifest.json`` with a sha256 for every file.
+``build_data`` copies or subsets the given annotation sources (each optional)
+to the padded Paraphase loci and writes ``manifest.json`` with a sha256 for
+every file. A data directory is a speed-up: ``run`` can also read the full
+source files directly.
 ``verify_data`` is called by ``run`` to check the manifest and that the
 calling regions of a run lie inside the subsets. The directory layout is
 defined in ``datalayout``.
@@ -13,8 +15,8 @@ once, through ``RegionSet.overlaps``. A table row is kept when its start
 position lies inside a region (padding makes this equivalent to an overlap
 test for the query alleles, which lie inside the regions).
 
-Contig names: ClinVar and HGMD omit the ``chr`` prefix, while the FASTA,
-Taiwan Biobank and AlphaMissense keep it. Matching uses the name without a
+Contig names: ClinVar and HGMD omit the ``chr`` prefix, while the FASTA and
+Taiwan Biobank keep it. Matching uses the name without a
 leading ``chr`` (``bare_chrom``); output rows keep the source spelling.
 """
 
@@ -43,7 +45,7 @@ from pathlib import Path
 
 import pysam
 
-from paralog2viewer import __version__
+from paralog2viewer import __version__, annotate
 from paralog2viewer.datalayout import DataLayout, bare_chrom
 from paralog2viewer.split import load_native_regions, parse_phase_region
 
@@ -84,64 +86,18 @@ GRCH38_PRIMARY_LENGTHS: Mapping[str, int] = {
     "chrM": 16569,
 }
 
-# ANNOVAR hg38 files behind the table_annovar.pl protocol list of the
-# Nextflow version.
-# The 1000g2015aug_* protocols read the *.sites.2015_08 files.
-ANNOVAR_FILTER_DATABASES: tuple[str, ...] = (
-    "ALL.sites.2015_08",
-    "AFR.sites.2015_08",
-    "AMR.sites.2015_08",
-    "EAS.sites.2015_08",
-    "EUR.sites.2015_08",
-    "SAS.sites.2015_08",
-    "exac03",
-    "esp6500siv2_all",
-    "esp6500siv2_aa",
-    "esp6500siv2_ea",
-    "nci60",
-    "avsnp147",
-    "cosmic70",
-    "clinvar_20240611",
-    "dbnsfp47a",
-    "gnomad_exome",
-    "gnomad_genome",
-    "dbscsnv11",
-    "kaviar_20150923",
-    "hrcr1",
-    "regsnpintron",
-    "gene4denovo201907",
-    "icgc28",
-    "gnomad41_exome",
-    "gnomad41_genome",
-)
-# Region-based database: (stem, chrom, start, end) 0-based column numbers of
-# the UCSC rmsk table; start is 0-based, end is exclusive.
+# ANNOVAR region-based database: (stem, chrom, start, end) 0-based column
+# numbers of the UCSC rmsk table; start is 0-based, end is exclusive.
 ANNOVAR_REGION_DATABASES: tuple[tuple[str, int, int, int], ...] = (
     ("rmsk", 5, 6, 7),
 )
-# Gene-based databases (refGene, ensGene, knownGene, refGeneWithVer) are small
-# and annotate by nearest gene, so they are copied whole with their mRNA FASTA.
-ANNOVAR_GENE_FILES: tuple[str, ...] = (
-    "hg38_refGene.txt",
-    "hg38_refGeneMrna.fa",
-    "hg38_refGeneVersion.txt",
-    "hg38_refGeneWithVer.txt",
-    "hg38_refGeneWithVerMrna.fa",
-    "hg38_ensGene.txt",
-    "hg38_ensGeneMrna.fa",
-    "hg38_knownGene.txt",
-    "hg38_knownGeneMrna.fa",
-    "hg38_kgXref.txt",
-)
-
-_PROFILE_COPY = (
-    "genemap2.txt",
-    "PanelList.tsv",
-    "DefaultTranscript.tsv",
-    "Comments.tsv",
-    "Methylated.tsv",
-    "variant_catalog.json",
-)
+# Extra files of the gene-based databases: they are small and annotate by
+# nearest gene, so they are copied whole.
+ANNOVAR_GENE_EXTRA = {
+    "refGene": ("hg38_refGeneMrna.fa",),
+    "ensGene": ("hg38_ensGeneMrna.fa",),
+    "knownGene": ("hg38_knownGeneMrna.fa", "hg38_kgXref.txt"),
+}
 # ClinVar.tsv.gz holds GRCh37 and GRCh38 rows; only the latter are kept.
 CLINVAR_ROW_FILTER: Mapping[str, tuple[str, ...]] = {"Assembly": ("GRCh38",)}
 # Present while build-data runs. It lets a rerun after an interrupted build
@@ -154,53 +110,27 @@ _OTHER_BUILD = re.compile(r"hg19|hg18|grch37|hs37", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class DataSources:
-    """Source paths for ``build_data``; the five directories are required.
+    """Source paths for ``build_data``; only the reference is required.
 
     Attributes:
         reference: GRCh38 FASTA (with ``.fai`` and ``.dict`` next to it).
-        vep_cache: VEP cache root holding ``homo_sapiens_merged`` and
-            ``plugins``.
-        annovar_humandb: ANNOVAR ``humandb`` directory.
-        intervar_db: InterVar ``intervardb`` directory.
-        profile: MViewer ``Profiles/Default`` directory (ClinVar, Taiwan
-            Biobank, HGMD, OMIM genemap2 and the small tables).
-        alphamissense: AlphaMissense hg38 table; default is under
-            ``vep_cache/plugins/alphamissense``.
-        maxentscan: MaxEntScan data directory; default is under
-            ``vep_cache/plugins/maxentscan``.
-        clinvar_name: ClinVar file name inside ``profile``.
-        taiwan_biobank_name: Taiwan Biobank GRCh38 file name in ``profile``.
-        hgmd_name: HGMD hg38 VCF file name in ``profile``.
+        vep_cache: VEP cache root holding ``homo_sapiens_merged``.
+        clinvar: NCBI ClinVar VCF, or the legacy ``ClinVar.tsv.gz`` table.
+        hgmd: HGMD Professional GRCh38 VCF.
+        taiwan_biobank: Taiwan Biobank GRCh38 allele-frequency table.
+        annovar_humandb: ANNOVAR ``humandb`` directory (ACMG only).
+        intervar_db: InterVar ``intervardb`` directory (ACMG only).
+        default_transcripts: Preferred transcript per gene.
     """
 
     reference: Path
-    vep_cache: Path
-    annovar_humandb: Path
-    intervar_db: Path
-    profile: Path
-    alphamissense: Path | None = None
-    maxentscan: Path | None = None
-    clinvar_name: str = "ClinVar.tsv.gz"
-    taiwan_biobank_name: str = (
-        "TaiwanBioBank_population_allelefreq_GRCh38.illumina1000"
-        ".freq-only.tsv.gz"
-    )
-    hgmd_name: str = "HGMD_Pro_hg38.vcf.gz"
-
-    @property
-    def alphamissense_path(self) -> Path:
-        """AlphaMissense table, falling back to the VEP plugins folder."""
-        return self.alphamissense or (
-            self.vep_cache
-            / "plugins"
-            / "alphamissense"
-            / "AlphaMissense_hg38.tsv.gz"
-        )
-
-    @property
-    def maxentscan_path(self) -> Path:
-        """MaxEntScan data directory, falling back to the VEP plugins."""
-        return self.maxentscan or (self.vep_cache / "plugins" / "maxentscan")
+    vep_cache: Path | None = None
+    clinvar: Path | None = None
+    hgmd: Path | None = None
+    taiwan_biobank: Path | None = None
+    annovar_humandb: Path | None = None
+    intervar_db: Path | None = None
+    default_transcripts: Path | None = None
 
 
 # --------------------------------------------------------------------------
@@ -926,21 +856,18 @@ def _copy_tree(src: Path, dst: Path) -> list[tuple[Path, Path]]:
 
 
 def _check_source_names(sources: DataSources) -> None:
-    """Rejects profile table names that are not GRCh38.
+    """Rejects variant tables whose names mark another genome build.
 
     Raises:
         ValueError: If a name marks another build, or the Taiwan Biobank
             name does not say GRCh38/hg38 (its hg19 file has no build tag).
     """
-    for name in (
-        sources.clinvar_name,
-        sources.taiwan_biobank_name,
-        sources.hgmd_name,
-    ):
-        if _OTHER_BUILD.search(name):
-            raise ValueError(f"{name}: not a GRCh38 table")
-    if not re.search(r"grch38|hg38", sources.taiwan_biobank_name, re.I):
-        raise ValueError(f"{sources.taiwan_biobank_name}: not marked GRCh38")
+    for path in (sources.clinvar, sources.taiwan_biobank, sources.hgmd):
+        if path is not None and _OTHER_BUILD.search(path.name):
+            raise ValueError(f"{path.name}: not a GRCh38 table")
+    twb = sources.taiwan_biobank
+    if twb is not None and not re.search(r"grch38|hg38", twb.name, re.I):
+        raise ValueError(f"{twb.name}: not marked GRCh38")
 
 
 def _run_copies(pairs: Sequence[tuple[Path, Path]], threads: int) -> None:
@@ -1051,53 +978,51 @@ def _subset_job(
     return target.name, subset(Path(src), target, regions, **options)
 
 
+def _is_vcf(path: Path) -> bool:
+    return path.name.endswith((".vcf.gz", ".vcf.bgz"))
+
+
 def _subset_jobs(
     sources: DataSources, layout: DataLayout, regions: RegionSet
 ) -> list[tuple[str, str, str, RegionSet, dict]]:
     """Lists the (kind, source, target, regions, options) subset jobs."""
-    profile, humandb = sources.profile, sources.annovar_humandb
-    jobs: list[tuple[str, str, str, RegionSet, dict]] = [
-        (
-            "table",
-            str(profile / sources.clinvar_name),
-            str(layout.clinvar),
-            regions,
-            {"keep_values": CLINVAR_ROW_FILTER},
-        ),
-        (
-            "table",
-            str(profile / sources.taiwan_biobank_name),
-            str(layout.taiwan_biobank),
-            regions,
-            {},
-        ),
-        (
-            "tabix",
-            str(profile / sources.hgmd_name),
-            str(layout.hgmd),
-            regions,
-            {"preset": "vcf"},
-        ),
-        (
-            "tabix",
-            str(sources.alphamissense_path),
-            str(layout.alphamissense),
-            regions,
-            {"columns": (0, 1, 1)},
-        ),
-    ]
-    for stem in ANNOVAR_FILTER_DATABASES:
-        name = f"hg38_{stem}.txt"
+    jobs: list[tuple[str, str, str, RegionSet, dict]] = []
+    if sources.clinvar is not None:
+        if _is_vcf(sources.clinvar):
+            jobs.append(
+                ("tabix", str(sources.clinvar), str(layout.clinvar_vcf),
+                 regions, {"preset": "vcf"})
+            )  # fmt: skip
+        else:
+            jobs.append(
+                ("table", str(sources.clinvar), str(layout.clinvar), regions,
+                 {"keep_values": CLINVAR_ROW_FILTER})
+            )  # fmt: skip
+    if sources.taiwan_biobank is not None:
         jobs.append(
-            (
-                "annovar",
-                str(humandb / name),
-                str(layout.annovar_humandb / name),
-                regions,
-                {},
-            )
-        )
+            ("table", str(sources.taiwan_biobank), str(layout.taiwan_biobank),
+             regions, {})
+        )  # fmt: skip
+    if sources.hgmd is not None:
+        jobs.append(
+            ("tabix", str(sources.hgmd), str(layout.hgmd), regions,
+             {"preset": "vcf"})
+        )  # fmt: skip
+    humandb = sources.annovar_humandb
+    if humandb is None:
+        return jobs
+    protocol, operation = annotate.annovar_protocol(humandb)
+    for name, op in zip(protocol.split(","), operation.split(","), strict=True):
+        if op != "f":
+            continue
+        file = annotate.annovar_file(name)
+        jobs.append(
+            ("annovar", str(humandb / file),
+             str(layout.annovar_humandb / file), regions, {})
+        )  # fmt: skip
     for stem, chrom_col, start_col, end_col in ANNOVAR_REGION_DATABASES:
+        if not (humandb / f"hg38_{stem}.txt").is_file():
+            continue
         name = f"hg38_{stem}.txt"
         options = {
             "chrom_col": chrom_col,
@@ -1106,15 +1031,25 @@ def _subset_jobs(
             "zero_based_start": True,
         }
         jobs.append(
-            (
-                "annovar",
-                str(humandb / name),
-                str(layout.annovar_humandb / name),
-                regions,
-                options,
-            )
-        )
+            ("annovar", str(humandb / name),
+             str(layout.annovar_humandb / name), regions, options)
+        )  # fmt: skip
     return jobs
+
+
+def _annovar_gene_files(humandb: Path) -> list[str]:
+    """Return the gene-based ANNOVAR files of the protocol found in humandb."""
+    protocol, operation = annotate.annovar_protocol(humandb)
+    names = []
+    for name, op in zip(protocol.split(","), operation.split(","), strict=True):
+        if op == "g":
+            names.append(annotate.annovar_file(name))
+            names += [
+                f
+                for f in ANNOVAR_GENE_EXTRA.get(name, ())
+                if (humandb / f).is_file()
+            ]
+    return names
 
 
 def build_data(
@@ -1128,12 +1063,12 @@ def build_data(
 ) -> dict:
     """Builds the annotation data directory and its manifest.
 
-    Steps: derive the padded regions; copy reference, InterVar, MaxEntScan,
-    small profile files, VEP plugin code and the VEP cache contigs the
-    regions touch; subset ClinVar (GRCh38 rows only), Taiwan Biobank, HGMD,
-    AlphaMissense and the ANNOVAR databases of the protocol list
-    (rebuilding their indexes); hash every file and write ``manifest.json``.
-    RCCX discriminating sites are not made here.
+    Steps: derive the padded regions; copy the reference, InterVar, the
+    default-transcript table and the VEP cache contigs the regions touch;
+    subset ClinVar (legacy table: GRCh38 rows only), Taiwan Biobank, HGMD and
+    the ANNOVAR databases InterVar reads (rebuilding their indexes); hash
+    every file and write ``manifest.json``. Each source is optional. RCCX
+    discriminating sites are not made here.
 
     Args:
         out_dir: Data directory. It may hold an earlier or interrupted
@@ -1190,37 +1125,40 @@ def build_data(
             layout.reference_fasta.with_suffix(".dict"),
         ),
     ]
-    copies += _copy_tree(sources.intervar_db, layout.intervardb)
-    copies += _copy_tree(sources.maxentscan_path, layout.maxentscan)
-    for name in _PROFILE_COPY:
-        copies.append((sources.profile / name, layout.profile / name))
-    plugin_src = sources.vep_cache / "plugins"
-    for plugin in sorted(plugin_src.glob("*.pm")):
-        copies.append((plugin, layout.vep_plugins / plugin.name))
-    for name in ANNOVAR_GENE_FILES:
-        copies.append(
-            (sources.annovar_humandb / name, layout.annovar_humandb / name)
+    if sources.intervar_db is not None:
+        copies += _copy_tree(sources.intervar_db, layout.intervardb)
+    if sources.default_transcripts is not None:
+        copies.append((sources.default_transcripts, layout.default_transcript))
+    if sources.annovar_humandb is not None:
+        for name in _annovar_gene_files(sources.annovar_humandb):
+            copies.append(
+                (sources.annovar_humandb / name, layout.annovar_humandb / name)
+            )
+    cache_src, contig_dirs, missing_contigs = None, [], []
+    if sources.vep_cache is not None:
+        cache_src = next(
+            iter(
+                sorted(
+                    (sources.vep_cache / "homo_sapiens_merged").glob("*_GRCh38")
+                )
+            ),
+            None,
         )
-
-    cache_src = next(
-        iter(
-            sorted((sources.vep_cache / "homo_sapiens_merged").glob("*_GRCh38"))
-        ),
-        None,
-    )
-    if cache_src is None:
-        raise FileNotFoundError("no homo_sapiens_merged/*_GRCh38 in VEP cache")
-    contig_dirs, missing_contigs = select_vep_contigs(
-        cache_src, [r[0] for r in region_list]
-    )
-    if missing_contigs:
-        LOGGER.warning("no VEP cache directory for %s", missing_contigs)
-    cache_dst = layout.vep_cache / "homo_sapiens_merged" / cache_src.name
-    for name in ("info.txt", "chr_synonyms.txt"):
-        if (cache_src / name).exists():
-            copies.append((cache_src / name, cache_dst / name))
-    for name in contig_dirs:
-        copies += _copy_tree(cache_src / name, cache_dst / name)
+        if cache_src is None:
+            raise FileNotFoundError(
+                "no homo_sapiens_merged/*_GRCh38 in VEP cache"
+            )
+        contig_dirs, missing_contigs = select_vep_contigs(
+            cache_src, [r[0] for r in region_list]
+        )
+        if missing_contigs:
+            LOGGER.warning("no VEP cache directory for %s", missing_contigs)
+        cache_dst = layout.vep_cache / "homo_sapiens_merged" / cache_src.name
+        for name in ("info.txt", "chr_synonyms.txt"):
+            if (cache_src / name).exists():
+                copies.append((cache_src / name, cache_dst / name))
+        for name in contig_dirs:
+            copies += _copy_tree(cache_src / name, cache_dst / name)
 
     jobs = _subset_jobs(sources, layout, region_set)
     for _, _, dst, _, _ in jobs:
@@ -1253,21 +1191,32 @@ def build_data(
         "regions": [list(r) for r in region_list],
         "contig_lengths_checked": dict(expected_lengths),
         "tool_versions": _tool_versions(),
-        "vep_cache": _vep_info(cache_src),
+        "vep_cache": _vep_info(cache_src) if cache_src else None,
         "vep_contigs_copied": contig_dirs,
         "vep_contigs_missing": missing_contigs,
-        "annovar_databases": [f"hg38_{s}.txt" for s in ANNOVAR_FILTER_DATABASES]
-        + [f"hg38_{s[0]}.txt" for s in ANNOVAR_REGION_DATABASES]
-        + list(ANNOVAR_GENE_FILES),
+        "annovar_databases": sorted(
+            str(p.relative_to(layout.annovar_humandb))
+            for p in layout.annovar_humandb.glob("hg38_*")
+            if not p.name.endswith(".idx")
+        )
+        if layout.annovar_humandb.is_dir()
+        else [],
         "subset_rows": dict(sorted(row_counts.items())),
         "sources": {
-            "reference": str(sources.reference),
-            "vep_cache": str(sources.vep_cache),
-            "annovar_humandb": str(sources.annovar_humandb),
-            "intervar_db": str(sources.intervar_db),
-            "profile": str(sources.profile),
-            "alphamissense": str(sources.alphamissense_path),
-            "maxentscan": str(sources.maxentscan_path),
+            **{
+                name: str(getattr(sources, name))
+                for name in (
+                    "reference",
+                    "vep_cache",
+                    "clinvar",
+                    "hgmd",
+                    "taiwan_biobank",
+                    "annovar_humandb",
+                    "intervar_db",
+                    "default_transcripts",
+                )
+                if getattr(sources, name) is not None
+            },
             "regions_input": [str(p) for p in _as_paths(regions)],
         },
         "files": records,

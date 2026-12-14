@@ -1,7 +1,8 @@
-# paralog2viewer: software only. The Clair3 model, ANNOVAR, InterVar,
-# MViewer.CLI, HGMD, OMIM, Taiwan Biobank and all patient data are mounted at
-# run time (/opt/clair3_model, /opt/annovar, /opt/intervar, and the directory
-# passed with --data).
+# paralog2viewer: software only. The Clair3 model, the annotation sources
+# (VEP cache, ClinVar, HGMD, ANNOVAR, InterVar, Taiwan Biobank) and all
+# patient data are given at run time, one option each (the model and ANNOVAR/
+# InterVar may also be mounted at /opt/clair3_model, /opt/annovar and
+# /opt/intervar).
 #
 # Base image pinned by version tag. The digest is recorded after the first CI
 # build (job summary of the `image` job); then replace the tag with

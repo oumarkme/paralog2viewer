@@ -9,7 +9,7 @@ from pathlib import Path
 import pysam
 import pytest
 
-from paralog2viewer import dataprep
+from paralog2viewer import annotate, dataprep
 from paralog2viewer.datalayout import DataLayout
 from paralog2viewer.dataprep import (
     DataSources,
@@ -470,9 +470,9 @@ def test_subset_table_keep_values_filters_rows(tmp_path: Path) -> None:
 
 def test_build_rejects_other_build_table_names(sources: DataSources) -> None:
     for bad in (
-        {"hgmd_name": "HGMD_Pro_hg19.vcf.gz"},
-        {"taiwan_biobank_name": "TB_population.tsv.gz"},
-        {"clinvar_name": "ClinVar_GRCh37.tsv.gz"},
+        {"hgmd": Path("HGMD_Pro_hg19.vcf.gz")},
+        {"taiwan_biobank": Path("TB_population.tsv.gz")},
+        {"clinvar": Path("ClinVar_GRCh37.tsv.gz")},
     ):
         with pytest.raises(ValueError, match="GRCh38"):
             dataprep._check_source_names(dataclasses.replace(sources, **bad))
@@ -502,27 +502,16 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DataSources:
         "assembly\tGRCh38\nsource_ClinVar\t202509\nother\tx\n"
     )
     (cache / "chr_synonyms.txt").write_text("")
-    (vep / "plugins").mkdir()
-    (vep / "plugins" / "MaxEntScan.pm").write_text("package X;")
-    (vep / "plugins" / "maxentscan").mkdir()
-    (vep / "plugins" / "maxentscan" / "me2x5").write_text("model")
-    am = vep / "plugins" / "alphamissense" / "AlphaMissense_hg38.tsv.gz"
-    am.parent.mkdir()
-    _bgzip_index(
-        "#CHROM\tPOS\tREF\tALT\nchr1\t150\tA\tG\nchr1\t4000\tA\tG\n",
-        am,
-        seq_col=0,
-        start_col=1,
-        end_col=1,
-    )
     humandb = root / "humandb"
     humandb.mkdir()
-    monkeypatch.setattr(dataprep, "ANNOVAR_FILTER_DATABASES", ("exac03",))
     monkeypatch.setattr(
-        dataprep, "ANNOVAR_REGION_DATABASES", (("rmsk", 5, 6, 7),)
+        annotate,
+        "ANNOVAR_DATABASES",
+        (("refGene", "g"), ("dbnsfp", "f"), ("rmsk", "r")),
     )
-    monkeypatch.setattr(dataprep, "ANNOVAR_GENE_FILES", ("hg38_refGene.txt",))
-    exac = humandb / "hg38_exac03.txt"
+    old = humandb / "hg38_dbnsfp42a.txt"
+    old.write_text("#Chr\tStart\n")
+    exac = humandb / "hg38_dbnsfp47a.txt"
     exac.write_text("#Chr\tStart\n" + "".join(_annovar_rows()))
     write_annovar_idx(exac, 100)
     (humandb / "hg38_rmsk.txt").write_text(
@@ -530,39 +519,43 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DataSources:
         "585\t1\t1\t1\t1\tchr1\t4000\t4100\t-1\t+\tB\n"
     )
     (humandb / "hg38_refGene.txt").write_text("gene\n")
+    (humandb / "hg38_refGeneMrna.fa").write_text(">x\nA\n")
+    (humandb / "hg38_cosmic70.txt").write_text("not read by InterVar\n")
     intervar = root / "intervardb"
     intervar.mkdir()
     (intervar / "mim2gene.txt").write_text("x")
     (intervar / "PS4.variants.hg38").write_text("x")
     (intervar / "PS4.variants.hg19").write_text("x")
-    profile = root / "profile"
-    profile.mkdir()
-    for name in dataprep._PROFILE_COPY:
-        (profile / name).write_text(name)
-    with gzip.open(profile / "ClinVar.tsv.gz", "wt") as handle:
-        handle.write(
-            "Chromosome\tPositionVCF\tAssembly\n"
-            "1\t150\tGRCh38\n1\t150\tGRCh37\n1\t4000\tGRCh38\n"
-        )
-    # Other-build files sit in the sources but must not be copied.
-    (profile / "HGMD_Pro_hg19.vcf.gz").write_text("hg19")
-    (profile / "TB_population.tsv.gz").write_text("hg19")
-    with gzip.open(profile / "TB_GRCh38.tsv.gz", "wt") as handle:
+    tables = root / "tables"
+    tables.mkdir()
+    (tables / "DefaultTranscript.tsv").write_text(
+        "Name\tChr\tDefaultTranscript\n"
+    )
+    _bgzip_index(
+        "##fileformat=VCFv4.1\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "1\t150\t11\tA\tG\t.\t.\tCLNSIG=Benign\n"
+        "1\t4000\t12\tA\tG\t.\t.\tCLNSIG=Benign\n",
+        tables / "clinvar.vcf.gz",
+        preset="vcf",
+    )
+    with gzip.open(tables / "TB_GRCh38.tsv.gz", "wt") as handle:
         handle.write("Chr\tPos\nchr1\t150\nchr1\t4000\n")
     _bgzip_index(
         "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
         "1\t150\tCM1\tA\tG\t.\t.\t.\n1\t4000\tCM2\tA\tG\t.\t.\t.\n",
-        profile / "HGMD.vcf.gz",
+        tables / "HGMD.vcf.gz",
         preset="vcf",
     )
     return DataSources(
         reference=ref,
         vep_cache=vep,
+        clinvar=tables / "clinvar.vcf.gz",
+        hgmd=tables / "HGMD.vcf.gz",
+        taiwan_biobank=tables / "TB_GRCh38.tsv.gz",
         annovar_humandb=humandb,
         intervar_db=intervar,
-        profile=profile,
-        taiwan_biobank_name="TB_GRCh38.tsv.gz",
-        hgmd_name="HGMD.vcf.gz",
+        default_transcripts=tables / "DefaultTranscript.tsv",
     )
 
 
@@ -585,15 +578,17 @@ def test_build_and_verify_roundtrip(
     assert manifest["regions"] == [["chr1", 0, 300]]
     assert layout.regions_bed.read_text() == "chr1\t0\t300\n"
     # Subsets keep only the in-region row (150) and drop 4000.
-    assert _read_gz_lines(layout.clinvar)[1:] == ["1\t150\tGRCh38"]
+    clinvar = _read_gz_lines(layout.clinvar_vcf)
+    assert [r.split("\t")[1] for r in clinvar if r[0] != "#"] == ["150"]
     assert _read_gz_lines(layout.taiwan_biobank)[1:] == ["chr1\t150"]
     assert [row.split("\t")[1] for row in _read_gz_lines(layout.hgmd)[1:]] == [
         "150"
     ]
-    assert [
-        row.split("\t")[1] for row in _read_gz_lines(layout.alphamissense)[1:]
-    ] == ["150"]
-    exac = layout.annovar_humandb / "hg38_exac03.txt"
+    # Only the newest dbNSFP and the files InterVar reads are kept.
+    assert not (layout.annovar_humandb / "hg38_dbnsfp42a.txt").exists()
+    assert not (layout.annovar_humandb / "hg38_cosmic70.txt").exists()
+    assert (layout.annovar_humandb / "hg38_refGeneMrna.fa").exists()
+    exac = layout.annovar_humandb / "hg38_dbnsfp47a.txt"
     _check_idx(exac)
     assert [x.split("\t")[1] for x in exac.read_text().splitlines()[1:]] == [
         str(100 + i * 37) for i in range(6) if 0 < 100 + i * 37 <= 300
@@ -602,21 +597,15 @@ def test_build_and_verify_roundtrip(
         "\n"
     ) == 1
     assert (layout.annovar_humandb / "hg38_refGene.txt").read_text() == "gene\n"
-    # VEP: only contig 1 is copied; plugin code and MaxEntScan are present.
+    # VEP: only contig 1 is copied.
     merged = layout.vep_cache / "homo_sapiens_merged" / "116_GRCh38"
     assert (merged / "1" / "all_vars.gz").exists()
     assert not (merged / "2").exists()
-    assert (layout.vep_plugins / "MaxEntScan.pm").exists()
-    assert (layout.maxentscan / "me2x5").read_text() == "model"
+    assert layout.default_transcript.exists()
     assert (layout.intervardb / "mim2gene.txt").exists()
     assert (layout.intervardb / "PS4.variants.hg38").exists()
-    # No hg19/GRCh37 file of any source reaches the data directory.
-    assert not [
-        p.name
-        for p in out.rglob("*")
-        if "hg19" in p.name.lower() or p.name == "TB_population.tsv.gz"
-    ]
-    assert not (layout.profile / "HGMD_Pro_hg19.vcf.gz").exists()
+    # No hg19 file of InterVar reaches the data directory.
+    assert not [p.name for p in out.rglob("*") if "hg19" in p.name.lower()]
     assert (layout.reference_fasta.with_suffix(".dict")).exists()
     assert Path(str(layout.reference_fasta) + ".fai").exists()
     assert manifest["vep_cache"] == {
@@ -648,21 +637,18 @@ def test_verify_reports_tampering_and_outside_calls(
         "outside regions: chr1:300-400",
         "outside regions: chr2:0-5",
     ]
-    (layout.profile / "Comments.tsv").write_text("changed!")
+    (layout.intervardb / "mim2gene.txt").write_text("changed!")
     (layout.profile / "extra.txt").write_text("x")
-    layout.maxentscan.joinpath("me2x5").unlink()
+    (layout.intervardb / "PS4.variants.hg38").unlink()
     problems = verify_data(out)
-    assert "checksum differs: profile/Comments.tsv" in problems or (
-        "size differs: profile/Comments.tsv" in problems
-    )
-    assert "missing file: maxentscan/me2x5" in problems
+    assert "size differs: intervardb/mim2gene.txt" in problems
+    assert "missing file: intervardb/PS4.variants.hg38" in problems
     assert "unlisted file: profile/extra.txt" in problems
     # Same-size edit is caught only by the checksum.
-    (layout.profile / "Comments.tsv").write_text("Comments.tsv")
-    (layout.profile / "Methylated.tsv").write_text("Methylated.xxx")
+    (layout.intervardb / "mim2gene.txt").write_text("y")
     quick = verify_data(out, checksums=False)
-    assert not any("Methylated" in p for p in quick)
-    assert "checksum differs: profile/Methylated.tsv" in verify_data(out)
+    assert not any("mim2gene" in p for p in quick)
+    assert "checksum differs: intervardb/mim2gene.txt" in verify_data(out)
 
 
 def test_verify_rejects_missing_manifest_and_wrong_build(
@@ -686,7 +672,7 @@ def test_build_rerun_over_partial_output(
     (out / dataprep.BUILD_SENTINEL).write_text("build in progress\n")
     layout.hgmd.write_bytes(b"truncated")
     (layout.hgmd.parent / "HGMD.partial.gz").write_bytes(b"junk")
-    (layout.clinvar.parent / "ClinVar.tsv.gz.plain.partial").write_text("x")
+    (layout.clinvar.parent / "clinvar.vcf.gz.plain.partial").write_text("x")
     second = build_data(
         out,
         sources,
@@ -723,3 +709,14 @@ def test_build_rejects_wrong_reference(
     bed.write_text("chr1\t100\t200\n")
     with pytest.raises(ValueError, match="not GRCh38"):
         build_data(tmp_path / "other", sources, bed, 100, 2)
+
+
+def test_build_with_reference_only(
+    tmp_path: Path, sources: DataSources
+) -> None:
+    bare = DataSources(reference=sources.reference)
+    out, manifest = _build(tmp_path, bare)
+    assert manifest["vep_cache"] is None and manifest["annovar_databases"] == []
+    assert set(manifest["sources"]) >= {"reference"}
+    assert "clinvar" not in manifest["sources"]
+    assert verify_data(out) == []

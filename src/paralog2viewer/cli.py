@@ -18,17 +18,12 @@ from paralog2viewer import (
     runner,
 )
 from paralog2viewer.datalayout import DataLayout
+from paralog2viewer.sources import Sources
 
 LOGGER = logging.getLogger("paralog2viewer")
 
 
-def _formats(text: str) -> tuple[str, ...]:
-    try:
-        return config.parse_formats(text)
-    except ValueError as err:
-        raise argparse.ArgumentTypeError(str(err)) from err
-
-
+# Needed for every run.
 REQUIRED_TOOLS = (
     "minimap2",
     "samtools",
@@ -37,15 +32,10 @@ REQUIRED_TOOLS = (
     "bgzip",
     "run_clair3.sh",
     "sawfish",
-    "vep",
     "blastn",
-    "perl",
-    "python3",
-    "/opt/annovar/table_annovar.pl",
-    "/opt/intervar/Intervar.py",
-    "/opt/clair3_model/pileup.pt",
-    "/opt/clair3_model/full_alignment.pt",
 )
+# Needed only by an optional source (VEP cache; ANNOVAR and InterVar).
+OPTIONAL_TOOLS = ("vep", "perl", "python3")
 
 
 def _threads(text: str) -> int:
@@ -86,14 +76,66 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--reference",
         type=Path,
-        help="GRCh38 FASTA with .fai and .dict (default: the copy in the "
-        "data directory made by build-data)",
+        help="GRCh38 FASTA with .fai and .dict (required unless --data "
+        "gives one)",
     )
     run.add_argument(
         "--data",
         type=Path,
-        help=f"data directory from build-data "
-        f"(fallback: ${config.DATA_ENV_VAR})",
+        help="data directory from build-data; fills every source below "
+        f"that is not given (fallback: ${config.DATA_ENV_VAR})",
+    )
+    src = run.add_argument_group(
+        "annotation sources (each optional; a missing one is reported as "
+        "'not assessed')"
+    )
+    src.add_argument(
+        "--vep-cache",
+        type=Path,
+        help="Ensembl VEP cache root holding homo_sapiens_merged/ "
+        "(consequence, HGVS, gnomAD and 1000 Genomes frequency)",
+    )
+    src.add_argument(
+        "--clinvar",
+        type=Path,
+        help="NCBI ClinVar GRCh38 VCF (clinvar.vcf.gz with .tbi)",
+    )
+    src.add_argument(
+        "--hgmd",
+        type=Path,
+        help="HGMD Professional GRCh38 VCF with .tbi (INFO CLASS)",
+    )
+    src.add_argument(
+        "--taiwan-biobank",
+        type=Path,
+        help="Taiwan Biobank allele-frequency table (bgzip, .tbi)",
+    )
+    src.add_argument(
+        "--annovar",
+        type=Path,
+        help="ANNOVAR directory (table_annovar.pl, humandb/); with "
+        "--intervar gives the ACMG class",
+    )
+    src.add_argument(
+        "--intervar",
+        type=Path,
+        help="InterVar directory (Intervar.py, intervardb/); needs --annovar",
+    )
+    src.add_argument(
+        "--gene-models",
+        type=Path,
+        help="UCSC genePred table (refGene.txt or .txt.gz) for the exon "
+        "track of the figures",
+    )
+    src.add_argument(
+        "--default-transcripts",
+        type=Path,
+        help="preferred transcript per gene (default: MANE Select)",
+    )
+    src.add_argument(
+        "--clair3-model",
+        type=Path,
+        help="Clair3 ONT model directory (default: /opt/clair3_model)",
     )
     run.add_argument(
         "--outdir",
@@ -106,13 +148,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--tmp",
         type=Path,
         help="scratch directory; own subdirectory is created",
-    )
-    run.add_argument(
-        "--format",
-        dest="formats",
-        type=_formats,
-        default=config.VALID_FORMATS,
-        help="comma list of vcf,mviewer,summary (default: all three)",
     )
     run.add_argument(
         "--figures",
@@ -134,19 +169,14 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--cache",
         type=Path,
-        help="annotation cache (default: <data>/annotation_cache.sqlite)",
+        help="annotation cache (default: <data>/annotation_cache.sqlite, "
+        "or a per-run file without --data)",
     )
     run.add_argument(
         "--pseudogene-tsv",
         type=Path,
         help="pseudogene allele table (default: "
         "known_gene_pseudogene_variants.tsv shipped with the package)",
-    )
-    run.add_argument(
-        "--vcf-annotation",
-        choices=config.VCF_ANNOTATION_MODES,
-        default="default",
-        help="VCF annotation content (default: %(default)s)",
     )
     run.add_argument(
         "--dry-run",
@@ -183,30 +213,33 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument(
         "--vep-cache",
         type=Path,
-        required=True,
-        help="VEP cache root containing homo_sapiens_merged/ and plugins/ "
-        "(plugins/ holds the VEP plugin code, alphamissense/ and "
-        "maxentscan/) (required)",
+        help="VEP cache root containing homo_sapiens_merged/",
+    )
+    build.add_argument(
+        "--clinvar",
+        type=Path,
+        help="NCBI ClinVar GRCh38 VCF (or the legacy ClinVar.tsv.gz table)",
+    )
+    build.add_argument("--hgmd", type=Path, help="HGMD Professional GRCh38 VCF")
+    build.add_argument(
+        "--taiwan-biobank",
+        type=Path,
+        help="Taiwan Biobank GRCh38 allele-frequency table",
     )
     build.add_argument(
         "--annovar-db",
         type=Path,
-        required=True,
-        help="ANNOVAR humandb directory with the hg38 annotation tables "
-        "(required)",
+        help="ANNOVAR humandb directory (for ACMG with InterVar)",
     )
     build.add_argument(
         "--intervar-db",
         type=Path,
-        required=True,
-        help="InterVar intervardb directory (required)",
+        help="InterVar intervardb directory (for ACMG)",
     )
     build.add_argument(
-        "--mviewer-profile",
+        "--default-transcripts",
         type=Path,
-        required=True,
-        help="MViewer profile data directory containing ClinVar, Taiwan "
-        "Biobank, HGMD, OMIM genemap2 and the small tables (required)",
+        help="preferred transcript per gene (DefaultTranscript.tsv)",
     )
     build.add_argument(
         "--regions",
@@ -244,7 +277,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def check_tools(names: Sequence[str] = REQUIRED_TOOLS) -> dict[str, str | None]:
+def check_tools(
+    names: Sequence[str] = REQUIRED_TOOLS + OPTIONAL_TOOLS,
+) -> dict[str, str | None]:
     """Looks up each tool; None marks a missing one.
 
     A bare name is searched on PATH; an absolute path must be a file.
@@ -263,9 +298,10 @@ def _run_check(args: argparse.Namespace) -> int:
     """Prints the tool table and the data check; returns the exit code."""
     missing = 0
     for name, path in check_tools().items():
-        label = name if len(name) < 14 else f"{name} "
-        print(f"{label:<14}{path or 'MISSING'}")
-        missing += path is None
+        optional = name in OPTIONAL_TOOLS
+        state = path or ("not found (optional)" if optional else "MISSING")
+        print(f"{name:<14}{state}")
+        missing += path is None and not optional
     data = config.resolve_data_dir(args.data)
     problems: list[str] = []
     if data is not None:
@@ -281,9 +317,12 @@ def _run_build_data(args: argparse.Namespace) -> int:
     sources = dataprep.DataSources(
         reference=args.reference,
         vep_cache=args.vep_cache,
+        clinvar=args.clinvar,
+        hgmd=args.hgmd,
+        taiwan_biobank=args.taiwan_biobank,
         annovar_humandb=args.annovar_db,
         intervar_db=args.intervar_db,
-        profile=args.mviewer_profile,
+        default_transcripts=args.default_transcripts,
     )
     dataprep.build_data(
         args.out, sources, args.regions, args.padding, args.threads
@@ -329,9 +368,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "build-data":
         return _run_build_data(args)
     data = config.resolve_data_dir(args.data)
-    if data is None:
-        parser.error(f"--data is required (or set {config.DATA_ENV_VAR})")
-    reference = args.reference or DataLayout(data).reference_fasta
+    reference = args.reference or (
+        DataLayout(data).reference_fasta if data is not None else None
+    )
+    if reference is None:
+        parser.error("--reference is required (or --data with a reference)")
+    sources = Sources(
+        vep_cache=args.vep_cache,
+        clinvar=args.clinvar,
+        hgmd=args.hgmd,
+        taiwan_biobank=args.taiwan_biobank,
+        annovar=args.annovar,
+        intervar=args.intervar,
+        gene_models=args.gene_models,
+        default_transcripts=args.default_transcripts,
+        clair3_model=args.clair3_model,
+    ).with_data(data)
     threads, clamped = config.clamp_threads(args.threads)
     if clamped:
         LOGGER.warning(
@@ -345,17 +397,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             bam=args.bam,
             reference=reference,
             data=data,
+            sources=sources,
             outdir=args.outdir,
             sample=args.sample,
             tmp=args.tmp,
             work_dir=args.work_dir,
-            formats=args.formats,
             figures=args.figures,
             threads=threads,
             memory_gb=args.memory,
             cache=args.cache,
             pseudogene_tsv=args.pseudogene_tsv,
-            vcf_annotation=args.vcf_annotation,
             dry_run=args.dry_run,
             resume=args.resume,
             verify_checksums=args.verify_checksums,

@@ -5,9 +5,9 @@ import dataclasses
 import os
 from pathlib import Path
 
+from paralog2viewer.sources import Sources
+
 DATA_ENV_VAR = "PARALOG2VIEWER_DATA"
-VALID_FORMATS = ("vcf", "mviewer", "summary")
-VCF_ANNOTATION_MODES = ("default", "full")
 # Share of the available memory used when --memory is not given.
 MEMORY_FRACTION = 0.8
 # cgroup limits above this are "no limit" (v1 reports a huge number).
@@ -15,32 +15,6 @@ _NO_LIMIT_BYTES = 1 << 60
 CGROUP_V2_MEMORY = Path("/sys/fs/cgroup/memory.max")
 CGROUP_V1_MEMORY = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
 PROC_MEMINFO = Path("/proc/meminfo")
-
-
-def parse_formats(text: str) -> tuple[str, ...]:
-    """Parses a comma-separated output format list.
-
-    Args:
-      text: For example "vcf,mviewer,summary". Case and spaces are ignored.
-
-    Returns:
-      Unique formats in the order given.
-
-    Raises:
-      ValueError: If the list is empty or has an unknown format.
-    """
-    items = [x.strip().lower() for x in text.split(",") if x.strip()]
-    if not items:
-        raise ValueError(
-            f"--format needs at least one of: {', '.join(VALID_FORMATS)}"
-        )
-    bad = [x for x in items if x not in VALID_FORMATS]
-    if bad:
-        raise ValueError(
-            f"unknown --format value(s): {', '.join(bad)}; "
-            f"choose from: {', '.join(VALID_FORMATS)}"
-        )
-    return tuple(dict.fromkeys(items))
 
 
 def resolve_data_dir(
@@ -136,20 +110,20 @@ class RunSettings:
     Attributes:
         bam: Paraphase BAM (``.bai`` and ``.json`` beside it).
         reference: GRCh38 FASTA with ``.fai``.
-        data: Data directory made by ``build-data``.
+        data: Data directory made by ``build-data``, or None.
+        sources: Annotation sources (already filled from ``data``).
         outdir: Parent of ``<outdir>/<sample>/``.
         sample: Sample ID; None derives it from the BAM name.
         tmp: Scratch parent; the run makes its own subdirectory in it.
         work_dir: Existing or new work directory to reuse for resuming; it
             is never deleted by the run (overrides the ``tmp`` subdirectory).
-        formats: Output formats (``vcf``, ``mviewer``, ``summary``).
         figures: Draw figures.
         threads: Maximum CPU threads; None uses every CPU in the affinity.
         memory_gb: Maximum memory in GB; None uses 80% of the available.
         cache: Annotation cache file; None uses
-            ``<data>/annotation_cache.sqlite``.
+            ``<data>/annotation_cache.sqlite`` with a data directory, else a
+            per-run file.
         pseudogene_tsv: Pseudogene allele table; None uses the packaged table.
-        vcf_annotation: ``default`` or ``full`` (more ANNOVAR fields).
         dry_run: Print the plan and exit.
         resume: Skip steps whose done-marker is valid.
         verify_checksums: Hash every data file at the start of the run.
@@ -157,18 +131,17 @@ class RunSettings:
 
     bam: Path
     reference: Path
-    data: Path
+    data: Path | None
     outdir: Path
+    sources: Sources = Sources()
     sample: str | None = None
     tmp: Path | None = None
     work_dir: Path | None = None
-    formats: tuple[str, ...] = VALID_FORMATS
     figures: bool = True
     threads: int | None = None
     memory_gb: float | None = None
     cache: Path | None = None
     pseudogene_tsv: Path | None = None
-    vcf_annotation: str = "default"
     dry_run: bool = False
     resume: bool = True
     verify_checksums: bool = False
@@ -186,10 +159,6 @@ class RunSettings:
             raise ValueError("threads must be >= 1")
         if self.memory_gb is not None and self.memory_gb <= 0:
             raise ValueError("--memory must be > 0")
-        if self.vcf_annotation not in VCF_ANNOTATION_MODES:
-            raise ValueError(
-                f"--vcf-annotation must be one of {VCF_ANNOTATION_MODES}"
-            )
         threads, _ = clamp_threads(self.threads)
         memory = (
             default_memory_gb() if self.memory_gb is None else self.memory_gb
