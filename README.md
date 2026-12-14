@@ -1,6 +1,6 @@
 # paralog2viewer
 
-[![version](https://img.shields.io/badge/version-1.3.1-0072B2?style=flat)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
+[![version](https://img.shields.io/badge/version-1.3.2-0072B2?style=flat)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-009E73)](https://www.gnu.org/licenses/gpl-3.0.html)
 [![genome](https://img.shields.io/badge/genome-GRCh38-CC79A7)](https://www.ncbi.nlm.nih.gov/grc/human)
 
@@ -8,14 +8,14 @@ Per-haplotype variant calls, annotation, and read-pileup figures for paralogous 
 
 Paraphase phases the reads of genes with close paralogs or pseudogenes (*SMN1*/*SMN2*, *PMS2*, *CYP21A2*, *GBA1*, and about 160 more) into haplotypes, but it does not call or annotate small variants per haplotype. paralog2viewer calls the variants of each Paraphase haplotype, annotates them with the sources you choose, and writes one self-contained HTML page per sample: a gene table, the flagged variants, and a read figure per region.
 
-Version 1.3.1. License GPL-3.0-or-later. Research use only; not a clinical diagnostic.
+Version 1.3.2. License GPL-3.0-or-later. Research use only; not a clinical diagnostic.
 
 ## Install
 
 Requirements: Linux (x86-64), Apptainer or Docker, a GRCh38 FASTA with `.fai` and `.dict`, and the Clair3 ONT model. The image holds the software (Clair3 2.0.3, Sawfish 2.2.1, minimap2 2.31, samtools and bcftools 1.24, VEP 116.1, BLAST+ 2.17.0). You supply the model and any annotation data.
 
 ```bash
-apptainer pull paralog2viewer.sif docker://ghcr.io/oumarkme/paralog2viewer:1.3.1
+apptainer pull paralog2viewer.sif docker://ghcr.io/oumarkme/paralog2viewer:1.3.2
 
 # Clair3 model r1041_e82_400bps_sup_v520 (20 MB; research-only license, so not in the image)
 mkdir clair3_model && cd clair3_model
@@ -41,13 +41,13 @@ apptainer exec -B /data paralog2viewer.sif paralog2viewer run \
   --outdir /data/results --threads 16 --memory 64
 ```
 
-Output: `/data/results/SAMPLE/paralog2viewer_summary.html`, one file that opens offline in a browser. Without annotation sources the page still shows every haplotype, figure, and variant, and the annotation columns read "not assessed". Add `--dry-run` to check the inputs and print the planned steps. With Docker, replace `apptainer exec -B /data paralog2viewer.sif` by `docker run --rm -u "$(id -u):$(id -g)" -v /data:/data ghcr.io/oumarkme/paralog2viewer:1.3.1`.
+Output: `/data/results/SAMPLE/paralog2viewer_summary.html`, one file that opens offline in a browser. Without annotation sources the page still shows every haplotype, figure, and variant, and the annotation columns read "not assessed". Add `--dry-run` to check the inputs and print the planned steps. With Docker, replace `apptainer exec -B /data paralog2viewer.sif` by `docker run --rm -u "$(id -u):$(id -g)" -v /data:/data ghcr.io/oumarkme/paralog2viewer:1.3.2`.
 
 Example output: the [HG002 summary page](docs/examples/hg002_summary.html), from an ONT run of the Genome in a Bottle reference sample HG002 (open it on the project website).
 
 ## Annotation sources
 
-Each source is optional; give the file as downloaded from its provider, and bind its directory into the container (`-B`).
+Each source is optional; give the file as downloaded from its provider, and bind its directory into the container (`-B`). Download links and preparation steps for every file are in [docs/usage.md](docs/usage.md#input-files-and-where-to-get-them).
 
 | Option | Give | Adds to the page |
 |---|---|---|
@@ -74,15 +74,15 @@ flowchart LR
     RCCX --> PAGE
 ```
 
-1. **Check.** The BAM sequence dictionary must match the FASTA; each source must exist, be indexed, and be GRCh38; `HP` values must be unique per region.
-2. **Split.** Primary reads with a confident Paraphase assignment (`RN`, `HP`, and `YC` tags) are written per haplotype. A region that Paraphase lists without haplotype details is skipped and named on the page.
-3. **Realign.** Each haplotype's reads are realigned from their raw sequence with minimap2 2.31 (`-x map-ont -Y --secondary=no`) to a window around the target locus.
-4. **Call.** Clair3 2.0.3 (`--platform=ont --haploid_precise --snp_min_af=0.10 --indel_min_af=0.13`) calls SNVs and indels. Sawfish 2.2.1 (`discover`, then `joint-call --treat-single-copy-as-haploid`) calls structural variants.
-5. **Normalize and merge.** bcftools 1.24 `norm -m -any` against the reference; one VCF with one haploid sample per haplotype.
-6. **Annotate.** Each unique allele is annotated once by the given sources: VEP 116.1 with `--max_af` and no plugins; ANNOVAR, then InterVar 2.2.1, for the ACMG class; ClinVar, HGMD, and Taiwan Biobank by exact allele match. Results go to an SQLite cache keyed by allele, source files, and reference.
-7. **Flag.** A variant row is P (pathogenic) or LP (likely pathogenic) by the highest class of ClinVar, InterVar (ACMG/AMP criteria), and HGMD. A note marks a known gene-to-pseudogene allele, a high-impact consequence with max allele frequency < 1%, or a variant of uncertain significance (VUS) with REVEL > 0.7 or CADD > 25 and frequency < 1%. A ClinVar conflict is a note.
-8. **RCCX.** Modules of the RP-C4-CYP21-TNX region (mono-, bi-, or trimodular) are called from the Paraphase haplotypes and BLAST-placed discriminating sites.
-9. **Figures.** One read-pileup figure per region (JPEG, 150 dpi, 180 mm wide, Okabe-Ito colors), embedded in the page.
+1. The BAM sequence dictionary must match the FASTA; each source must exist, be indexed, and be GRCh38; `HP` values must be unique per region.
+2. Primary reads with a confident Paraphase assignment (`RN`, `HP`, and `YC` tags) are written per haplotype. A region that Paraphase lists without haplotype details is skipped and named on the page.
+3. Each haplotype's reads are realigned from their raw sequence with minimap2 2.31 (`-x map-ont -Y --secondary=no`) to a window around the target locus.
+4. Clair3 2.0.3 (`--platform=ont --haploid_precise --snp_min_af=0.10 --indel_min_af=0.13`) calls SNVs and indels. Sawfish 2.2.1 (`discover`, then `joint-call --treat-single-copy-as-haploid`) calls structural variants.
+5. bcftools 1.24 `norm -m -any` normalizes the calls against the reference, and the haplotypes are merged into one VCF with one haploid sample each.
+6. Each unique allele is annotated once by the given sources: VEP 116.1 with `--max_af` and no plugins; ANNOVAR, then InterVar 2.2.1, for the ACMG class; ClinVar, HGMD, and Taiwan Biobank by exact allele match. Results go to an SQLite cache keyed by allele, source files, and reference.
+7. A variant row is P (pathogenic) or LP (likely pathogenic) by the highest class of ClinVar, InterVar (ACMG/AMP criteria), and HGMD. A note marks a known gene-to-pseudogene allele, a high-impact consequence with max allele frequency < 1%, or a variant of uncertain significance (VUS) with REVEL > 0.7 or CADD > 25 and frequency < 1%. A ClinVar conflict is a note.
+8. Modules of the RP-C4-CYP21-TNX region (mono-, bi-, or trimodular) are called from the Paraphase haplotypes and BLAST-placed discriminating sites.
+9. One read-pileup figure per region (JPEG, 150 dpi, 180 mm wide, Okabe-Ito colors) is embedded in the page.
 
 Validation: v1.2 ran on 31 of 251 available clinical ONT samples without error. On one whole-genome sample, v1.3.0 gave the same 67,282 variant rows and the same P and LP rows (17 P, 19 LP) as v1.2.1. The expected differences from v1.2 are listed in [docs/usage.md](docs/usage.md#differences-from-v12).
 

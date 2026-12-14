@@ -1,6 +1,61 @@
 # paralog2viewer usage
 
-Reference for paralog2viewer v1.3.1. Install and the minimum run are in the [README](../README.md).
+Reference for paralog2viewer v1.3.2. Install and the minimum run are in the [README](../README.md).
+
+## Input files and where to get them
+
+Every file must be on GRCh38. Links were checked on 2026-12-14.
+
+### GRCh38 FASTA (required)
+
+Use the FASTA the Paraphase BAM was aligned to; the run stops if the BAM contigs differ. A common choice is the NCBI analysis set [GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz](https://ftp.ncbi.nlm.nih.gov/genomes/all/GCA/000/001/405/GCA_000001405.15_GRCh38/seqs_for_alignment_pipelines.ucsc_ids/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna.gz). Decompress it, then make the indexes with `samtools faidx GRCh38.fa` and `samtools dict GRCh38.fa -o GRCh38.dict`.
+
+### Clair3 model (required)
+
+See the README, Install.
+
+### `--vep-cache`
+
+Ensembl VEP cache, release 116, merged (Ensembl and RefSeq) GRCh38: [homo_sapiens_merged_vep_116_GRCh38.tar.gz](https://ftp.ensembl.org/pub/release-116/variation/indexed_vep_cache/homo_sapiens_merged_vep_116_GRCh38.tar.gz) (Ensembl FTP site). Unpack it with `tar -xzf` into a directory and give that directory; it then holds `homo_sapiens_merged/116_GRCh38/`. The cache release must be 116, the VEP release in the image.
+
+### `--clinvar`
+
+NCBI ClinVar weekly VCF: [clinvar.vcf.gz](https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/clinvar.vcf.gz) and [clinvar.vcf.gz.tbi](https://ftp.ncbi.nlm.nih.gov/pub/clinvar/vcf_GRCh38/clinvar.vcf.gz.tbi) from the ClinVar FTP site, `vcf_GRCh38/`. Use the files as downloaded.
+
+### `--hgmd`
+
+HGMD Professional is licensed by [QIAGEN](https://www.qiagen.com/us/products/discovery-and-translational-research/next-generation-sequencing/informatics-and-data/interpretation-content-databases/hgmd); the [public HGMD site](https://www.hgmd.cf.ac.uk/) has no download. Licensed users download the GRCh38 VCF (for example `HGMD_Pro_<release>_hg38.vcf.gz`) and index it with `tabix -p vcf` if no `.tbi` came with it. The tool reads the `CLASS` INFO field.
+
+### `--annovar`
+
+Register on the [ANNOVAR download page](https://annovar.openbioinformatics.org/en/latest/user-guide/download/) to receive the program. Then download the 11 databases that InterVar reads into `annovar/humandb/`:
+
+```bash
+cd annovar
+for db in refGene ensGene knownGene avsnp147 dbnsfp47a clinvar_20240611 \
+          gnomad_genome esp6500siv2_all 1000g2015aug dbscsnv11; do
+  perl annotate_variation.pl -buildver hg38 -downdb -webfrom annovar "$db" humandb/
+done
+perl annotate_variation.pl -buildver hg38 -downdb rmsk humandb/   # from UCSC
+```
+
+Keep the name `avsnp147`, because InterVar reads that column by name. For dbNSFP and ClinVar, a newer version (for example `dbnsfp42a` or a later `clinvar_<date>`) also works; the newest one found in `humandb/` is used.
+
+### `--intervar`
+
+[InterVar on GitHub](https://github.com/WGLab/InterVar) (tested with v2.2.1): download a release and give its directory, which holds `Intervar.py` and `intervardb/`.
+
+### `--taiwan-biobank`
+
+Taiwan Biobank allele frequencies can be browsed at [TaiwanView](https://taiwanview.twbiobank.org.tw/). We have not found a public bulk download; ask Taiwan Biobank for the file. The tool reads a tab-separated table with a header line, bgzip-compressed with a tabix index (`tabix -s 1 -b 2 -e 2 -S 1`). Columns: chromosome, 1-based position, `Ref`, and `Freq.`, which lists `allele:frequency` pairs separated by spaces, the reference allele included (for example `A:0.9871 G:0.0129`). The file name must say GRCh38 or hg38.
+
+### `--gene-models`
+
+UCSC RefSeq gene table for hg38: [refGene.txt.gz](https://hgdownload.soe.ucsc.edu/goldenPath/hg38/database/refGene.txt.gz). The ANNOVAR file `humandb/hg38_refGene.txt` has the same layout and also works.
+
+### `--default-transcripts`
+
+No public file exists; write your own when your lab reports on transcripts other than MANE Select. The table is tab-separated, one gene per line, with the gene symbol and one or more RefSeq (`NM_`, `NR_`) or Ensembl (`ENST`) accessions; the version suffix is ignored, and a header line is skipped. Without it, the tool uses the MANE Select transcript, which VEP reports.
 
 ## Options of `run`
 
@@ -44,10 +99,10 @@ paralog2viewer build-data --out /path/to/data --reference /path/to/GRCh38.fa \
 
 `<outdir>/<SAMPLE_ID>/paralog2viewer_summary.html` is one self-contained file that works offline.
 
-- **Top bar.** Flag tags, for example `17 P / 19 LP / 84 note`, counted per haplotype. A click lists those variants. When ClinVar, HGMD, and ACMG are all missing, a bar says P/LP was not assessed.
-- **Gene table.** Sorted by P, LP, and note count, then gene name. CN compares resolved haplotypes (two-copy haplotypes counted twice) with Paraphase `total_cn`; a mismatch is a note (yellow oval). PROBLEM marks a failed or aborted step. Genes without haplotypes are listed in one fold.
-- **Gene panel.** A click on a gene opens its flagged variants, one row per variant with its haplotypes joined, grouped by the locus role of the haplotype (gene, paralog, pseudogene, unresolved). ClinVar, HGMD, and ACMG are separate columns, each "not assessed" when its source was not given. The panel also holds the figures, each with a Download link.
-- **Footer.** The thresholds, the sources used, and the sources not assessed.
+- The top bar shows the flag tags, for example `17 P / 19 LP / 84 note`, counted per haplotype. A click lists those variants. When ClinVar, HGMD, and ACMG are all missing, a bar says P/LP was not assessed.
+- The gene table is sorted by P, LP, and note count, then gene name. CN compares resolved haplotypes (two-copy haplotypes counted twice) with Paraphase `total_cn`; a mismatch is a note (yellow oval). PROBLEM marks a failed or aborted step. Genes without haplotypes are listed in one fold.
+- A click on a gene opens its flagged variants, one row per variant with its haplotypes joined, grouped by the locus role of the haplotype (gene, paralog, pseudogene, unresolved). ClinVar, HGMD, and ACMG are separate columns, each "not assessed" when its source was not given. The panel also holds the figures, each with a Download link.
+- The footer lists the thresholds, the sources used, and the sources not assessed.
 
 `figures/` is written only when the page could not be written: one JPEG per region (`<region>.jpeg`), or one per locus (`<region>_<SYMBOL>.jpeg`) when a region's haplotypes map to different loci, plus the RCCX module figure. A summary error is logged and never fails the run. The work directory keeps `timings.tsv` (wall time, CPU time, and peak memory per step).
 
@@ -88,13 +143,17 @@ v1.3.0 writes only the summary page. The VCF and the 365-column table of v1.2 ar
 
 From the HG002 run linked in the README.
 
-**SMN1 and SMN2.** Paraphase assigns each haplotype to SMN1 or SMN2, and each copy is drawn at its own locus. From top to bottom, a figure shows gene models with numbered exons, then the alleles that differ between the haplotypes shown. Below them, each haplotype has one band with its gene and role, read depth, and up to 40 reads, with a tick at each allele a read carries. Colored dots mark alleles that some haplotypes carry and others do not; white diamonds mark P/LP alleles; black squares mark known pseudogene alleles. Site A is SMN1 c.840C>T, the base that tells SMN1 from SMN2.
+### SMN1 and SMN2
+
+Paraphase assigns each haplotype to SMN1 or SMN2, and each copy is drawn at its own locus. From top to bottom, a figure shows gene models with numbered exons, then the alleles that differ between the haplotypes shown. Below them, each haplotype has one band with its gene and role, read depth, and up to 40 reads, with a tick at each allele a read carries. Colored dots mark alleles that some haplotypes carry and others do not; white diamonds mark P/LP alleles; black squares mark known pseudogene alleles. Site A is SMN1 c.840C>T, the base that tells SMN1 from SMN2.
 
 ![HG002 SMN1 haplotypes](images/smn1_SMN1.jpeg)
 
 ![HG002 SMN2 haplotype](images/smn1_SMN2.jpeg)
 
-**RCCX module.** One box per gene (RP, C4, CYP21, TNX) for each allele. In HG002, allele 1 is bimodular and allele 2 is monomodular. These calls have not been checked against published HG002 assemblies.
+### RCCX module
+
+One box per gene (RP, C4, CYP21, TNX) for each allele. In HG002, allele 1 is bimodular and allele 2 is monomodular. These calls have not been checked against published HG002 assemblies.
 
 ![HG002 RCCX module figure](images/rccx_module.jpeg)
 
