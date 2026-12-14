@@ -81,7 +81,7 @@ from paralog2viewer.lookups import GeneTables, LookupTables
 
 LOGGER = logging.getLogger("paralog2viewer")
 
-RECORD_SCHEMA_VERSION = "2"
+RECORD_SCHEMA_VERSION = "3"
 # Cache key part: a code upgrade never reuses records of another version.
 CACHE_SCHEMA = f"{RECORD_SCHEMA_VERSION}+{__version__}"
 RECORD_FIELDS: tuple[str, ...] = (
@@ -533,12 +533,26 @@ def intervar_command(
 # --- parsing and joining ---------------------------------------------------
 
 
+# The fixed leading columns of VEP's tab output. VEP ``--tab`` writes every
+# further field (SYMBOL, HGVSc, MANE_SELECT, MAX_AF, ...) as its own column;
+# the default text format packs them into one ``Extra`` column instead.
+VEP_FIXED_COLUMNS = frozenset(
+    {
+        VEP_KEY_COLUMN, "Location", "Allele", "Gene", "Feature",
+        "Feature_type", "Consequence", "cDNA_position", "CDS_position",
+        "Protein_position", "Amino_acids", "Codons", "Existing_variation",
+        "Extra",
+    }
+)  # fmt: skip
+
+
 def read_vep_tab(path: Path) -> list[dict[str, str]]:
     """Read a VEP ``--tab`` file into row dicts.
 
     Lines starting ``##`` are skipped; the line starting with ``#`` is the
-    header. The ``Extra`` column is split into ``KEY=VALUE`` pairs stored
-    under the key ``"_extra"`` (a dict).
+    header. Every column after the fixed ones, and every ``KEY=VALUE`` pair
+    of an ``Extra`` column if there is one, is stored under ``"_extra"`` (a
+    dict); VEP's ``-`` placeholder is kept and read as empty later.
     """
     rows: list[dict[str, str]] = []
     header: list[str] | None = None
@@ -553,7 +567,7 @@ def read_vep_tab(path: Path) -> list[dict[str, str]]:
             if header is None:
                 raise ValueError(f"{path}: data before VEP header")
             row = dict(zip(header, line.split("\t"), strict=False))
-            extra = {}
+            extra = {k: v for k, v in row.items() if k not in VEP_FIXED_COLUMNS}
             for item in row.get("Extra", "").split(";"):
                 name, _, value = item.partition("=")
                 if name:

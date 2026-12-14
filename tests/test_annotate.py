@@ -474,3 +474,22 @@ def test_cache_is_not_reused_across_tool_versions(
     monkeypatch.setattr(annotate, "CACHE_SCHEMA", "2+99.0.0")
     assert cache.get_many(["chr1:1:A:C"]) == {}
     cache.close()
+
+
+def test_read_vep_tab_takes_fields_from_their_own_columns(
+    tmp_path: Path,
+) -> None:
+    # VEP --tab writes one column per field and has no Extra column.
+    path = tmp_path / "v.txt"
+    path.write_text(
+        "## VEP\n"
+        + VEP_HEADER.removesuffix("\tExtra")
+        + "\tSYMBOL\tMANE_SELECT\tHGVSc\tMAX_AF\n"
+        "k\t6:100\tA\tENSG1\tNM_1.1\tTranscript\tmissense_variant"
+        "\t-\t-\t-\t-\t-\t-\tCYP21A2\tNM_1.1\tNM_1.1:c.1A>G\t0.02\n"
+    )
+    (row,) = annotate.read_vep_tab(path)
+    assert row["_extra"]["SYMBOL"] == "CYP21A2"
+    assert row["_extra"]["MAX_AF"] == "0.02"
+    (tx,) = annotate.vep_transcripts([row])
+    assert tx["mane_select"] == "NM_1.1" and tx["hgvsc"] == "NM_1.1:c.1A>G"

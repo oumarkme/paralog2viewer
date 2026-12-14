@@ -1,6 +1,6 @@
 # paralog2viewer
 
-[![version](https://img.shields.io/badge/version-1.2.1-0072B2?style=flat)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
+[![version](https://img.shields.io/badge/version-1.2.2-0072B2?style=flat)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-009E73)](https://www.gnu.org/licenses/gpl-3.0.html)
 [![container](https://img.shields.io/badge/container-ghcr.io-56B4E9?logo=docker&logoColor=white)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
 [![python](https://img.shields.io/badge/python-3.11-E69F00?logo=python&logoColor=white)](https://www.python.org/)
@@ -8,7 +8,7 @@
 
 Per-haplotype variant calls, annotation, and read-pileup figures for paralogous genes, starting from an Oxford Nanopore (ONT) Paraphase result.
 
-Version 1.2.1. License GPL-3.0-or-later. Research use only, not a clinical diagnostic.
+Version 1.2.2. License GPL-3.0-or-later. Research use only, not a clinical diagnostic.
 
 For each sample you get one annotated variant call format (VCF) file, one 365-column MViewer-format table, one figure per gene region, and a one-page HTML summary. A figure shows every read of a region as one row, grouped by haplotype (`HP` tag). Colored dots mark alleles that some haplotypes carry and others do not. White diamonds mark alleles that ClinVar, InterVar or HGMD calls Pathogenic or Likely pathogenic. Black squares mark pseudogene-type alleles from a curated table. For the RCCX region (RP-C4-CYP21-TNX modules), a second figure shows the module structure and the gene-conversion call per haplotype.
 
@@ -85,13 +85,13 @@ The image holds software only (Clair3, Sawfish, minimap2, samtools, bcftools, VE
 
 ```bash
 # Apptainer (HPC): converts the image to one .sif file
-apptainer pull paralog2viewer.sif docker://ghcr.io/oumarkme/paralog2viewer:1.2.1
+apptainer pull paralog2viewer.sif docker://ghcr.io/oumarkme/paralog2viewer:1.2.2
 
 # Docker
-docker pull ghcr.io/oumarkme/paralog2viewer:1.2.1
+docker pull ghcr.io/oumarkme/paralog2viewer:1.2.2
 ```
 
-The examples below use Apptainer. With Docker, replace `apptainer exec -B a:b paralog2viewer.sif` by `docker run --rm -u "$(id -u):$(id -g)" -v a:b ghcr.io/oumarkme/paralog2viewer:1.2.1`, with one `-v` per mount.
+The examples below use Apptainer. With Docker, replace `apptainer exec -B a:b paralog2viewer.sif` by `docker run --rm -u "$(id -u):$(id -g)" -v a:b ghcr.io/oumarkme/paralog2viewer:1.2.2`, with one `-v` per mount.
 
 **2. Download the Clair3 model (one time).** Calling uses the Clair3 ONT model `r1041_e82_400bps_sup_v520` (20 MB, two files). The model is licensed by Oxford Nanopore for research purposes only, so it is not in the image. Get it from the Clair3 authors' server, or copy it out of the official Clair3 image if that server is slow or unreachable. Both give the same files.
 
@@ -265,7 +265,7 @@ paralog2viewer is GPL-3.0-or-later (see `LICENSE`). Third-party tools keep their
 
 Citation: no paper describes paralog2viewer yet. If you publish results, cite the tools above. PubMed IDs were not checked.
 
-History: v0.9.0 replaced an earlier Nextflow pipeline with this single Python tool. v1.0.0 adds the summary page and the in-house RCCX module order (monomodular, bimodular, trimodular). v1.2.0 counts a ClinVar conflict as a note, not as P or LP, and gives each haplotype of the TNXB region the role of TNXB (gene) or TNXA (pseudogene). v1.2.1 skips a Paraphase region that lists haplotypes without haplotype details (CFHclust in WGS data) instead of stopping, and names it on the summary page.
+History: v0.9.0 replaced an earlier Nextflow pipeline with this single Python tool. v1.0.0 adds the summary page and the in-house RCCX module order (monomodular, bimodular, trimodular). v1.2.0 counts a ClinVar conflict as a note, not as P or LP, and gives each haplotype of the TNXB region the role of TNXB (gene) or TNXA (pseudogene). v1.2.1 skips a Paraphase region that lists haplotypes without haplotype details (CFHclust in WGS data) instead of stopping, and names it on the summary page. v1.2.2 reads the VEP fields (SYMBOL, HGVS, MANE Select, canonical flag, MAX_AF) from their own columns of the `--tab` output; earlier versions found them empty, so gene, transcript and HGVS fell back to DefaultTranscript.tsv, ANNOVAR and the first VEP row.
 
 ## Author
 
