@@ -1,6 +1,6 @@
 # paralog2viewer usage
 
-Reference for paralog2viewer v1.3.0. Install and the minimum run are in the [README](../README.md).
+Reference for paralog2viewer v1.3.1. Install and the minimum run are in the [README](../README.md).
 
 ## Options of `run`
 

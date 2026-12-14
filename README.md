@@ -1,21 +1,21 @@
 # paralog2viewer
 
-[![version](https://img.shields.io/badge/version-1.3.0-0072B2?style=flat)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
+[![version](https://img.shields.io/badge/version-1.3.1-0072B2?style=flat)](https://github.com/oumarkme/paralog2viewer/pkgs/container/paralog2viewer)
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-009E73)](https://www.gnu.org/licenses/gpl-3.0.html)
 [![genome](https://img.shields.io/badge/genome-GRCh38-CC79A7)](https://www.ncbi.nlm.nih.gov/grc/human)
 
 Per-haplotype variant calls, annotation, and read-pileup figures for paralogous genes, from an Oxford Nanopore (ONT) Paraphase result.
 
-Paraphase phases the reads of genes with close paralogs or pseudogenes (*SMN1*/*SMN2*, *PMS2*, *CYP21A2*, *GBA1*, and about 160 more) into haplotypes, but it does not call or annotate small variants per haplotype. paralog2viewer calls the variants of each Paraphase haplotype, annotates them with the sources you choose, and writes one self-contained HTML page per sample: a gene table, the flagged variants, and a read figure per region. The audience is clinical-lab bioinformaticians and geneticists who review these genes.
+Paraphase phases the reads of genes with close paralogs or pseudogenes (*SMN1*/*SMN2*, *PMS2*, *CYP21A2*, *GBA1*, and about 160 more) into haplotypes, but it does not call or annotate small variants per haplotype. paralog2viewer calls the variants of each Paraphase haplotype, annotates them with the sources you choose, and writes one self-contained HTML page per sample: a gene table, the flagged variants, and a read figure per region.
 
-Status: v1.3.0, under active development. License GPL-3.0-or-later. Research use only; not a clinical diagnostic.
+Version 1.3.1. License GPL-3.0-or-later. Research use only; not a clinical diagnostic.
 
 ## Install
 
 Requirements: Linux (x86-64), Apptainer or Docker, a GRCh38 FASTA with `.fai` and `.dict`, and the Clair3 ONT model. The image holds the software (Clair3 2.0.3, Sawfish 2.2.1, minimap2 2.31, samtools and bcftools 1.24, VEP 116.1, BLAST+ 2.17.0). You supply the model and any annotation data.
 
 ```bash
-apptainer pull paralog2viewer.sif docker://ghcr.io/oumarkme/paralog2viewer:1.3.0
+apptainer pull paralog2viewer.sif docker://ghcr.io/oumarkme/paralog2viewer:1.3.1
 
 # Clair3 model r1041_e82_400bps_sup_v520 (20 MB; research-only license, so not in the image)
 mkdir clair3_model && cd clair3_model
@@ -41,13 +41,13 @@ apptainer exec -B /data paralog2viewer.sif paralog2viewer run \
   --outdir /data/results --threads 16 --memory 64
 ```
 
-Output: `/data/results/SAMPLE/paralog2viewer_summary.html`, one file that opens offline in a browser. Without annotation sources the page still shows every haplotype, figure, and variant, and the annotation columns read "not assessed". Add `--dry-run` to check the inputs and print the planned steps. With Docker, replace `apptainer exec -B /data paralog2viewer.sif` by `docker run --rm -u "$(id -u):$(id -g)" -v /data:/data ghcr.io/oumarkme/paralog2viewer:1.3.0`.
+Output: `/data/results/SAMPLE/paralog2viewer_summary.html`, one file that opens offline in a browser. Without annotation sources the page still shows every haplotype, figure, and variant, and the annotation columns read "not assessed". Add `--dry-run` to check the inputs and print the planned steps. With Docker, replace `apptainer exec -B /data paralog2viewer.sif` by `docker run --rm -u "$(id -u):$(id -g)" -v /data:/data ghcr.io/oumarkme/paralog2viewer:1.3.1`.
 
 Example output: the [HG002 summary page](docs/examples/hg002_summary.html), from an ONT run of the Genome in a Bottle reference sample HG002 (open it on the project website).
 
 ## Annotation sources
 
-Each source is optional. One option turns it on and takes the file as its provider distributes it. Bind each directory into the container (`-B`).
+Each source is optional; give the file as downloaded from its provider, and bind its directory into the container (`-B`).
 
 | Option | Give | Adds to the page |
 |---|---|---|
